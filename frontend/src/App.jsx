@@ -100,8 +100,8 @@ function GoogleLogin({ onLogin }) {
           {googleClientId
             ? <div id="google-sign-in" className="google-sign-in" />
             : <button className="google-placeholder" disabled>
-                Loading Google sign-in…
-              </button>
+              Loading Google sign-in…
+            </button>
           }
           {!googleClientId && !error && <p className="oauth-note">Loading OAuth configuration…</p>}
           {googleReady && <p className="oauth-note">Google sign-in is ready.</p>}
@@ -158,35 +158,44 @@ function App() {
   const [editingPomodoro, setEditingPomodoro] = useState(null)
   const [selectedMemberId, setSelectedMemberId] = useState(null)
   const [memberPeriod, setMemberPeriod] = useState('Today')
+  const [memberDate, setMemberDate] = useState(todayKey)
   const [showCalendarEvent, setShowCalendarEvent] = useState(false)
   const [calendarEventDate, setCalendarEventDate] = useState(todayKey)
   const [editingCalendarEvent, setEditingCalendarEvent] = useState(null)
 
   async function refreshData() {
-    const [usersResult, sessionsResult, tasksResult, pomodorosResult, subjectsResult] = await Promise.all([
-      fetch(`${API}/api/users`),
-      fetch(`${API}/api/sessions`),
-      fetch(`${API}/api/tasks`),
-      fetch(`${API}/api/pomodoros`),
-      fetch(`${API}/api/subjects`),
-    ])
-    if (usersResult.ok) {
-      const liveUsers = await usersResult.json()
-      setUsers(liveUsers)
-      setUser(current => {
-        if (!current) return current
-        return liveUsers.find(member => member.id === current.id) || current
-      })
-    }
-    if (sessionsResult.ok) setSessions(await sessionsResult.json())
-    if (tasksResult.ok) setTasks(await tasksResult.json())
-    if (pomodorosResult.ok) {
-      const presets = await pomodorosResult.json()
-      setPomodoros(presets)
-      setSelectedPomodoro(current => current || presets[0] || null)
-    }
-    if (subjectsResult?.ok) {
-      setSubjects(await subjectsResult.json())
+    try {
+      const [usersRes, sessionsRes, tasksRes, pomodorosRes, subjectsRes] = await Promise.allSettled([
+        fetch(`${API}/api/users`),
+        fetch(`${API}/api/sessions`),
+        fetch(`${API}/api/tasks`),
+        fetch(`${API}/api/pomodoros`),
+        fetch(`${API}/api/subjects`),
+      ])
+      if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
+        const liveUsers = await usersRes.value.json()
+        setUsers(liveUsers)
+        setUser(current => {
+          if (!current) return current
+          return liveUsers.find(member => member.id === current.id) || current
+        })
+      }
+      if (sessionsRes.status === 'fulfilled' && sessionsRes.value.ok) {
+        setSessions(await sessionsRes.value.json())
+      }
+      if (tasksRes.status === 'fulfilled' && tasksRes.value.ok) {
+        setTasks(await tasksRes.value.json())
+      }
+      if (pomodorosRes.status === 'fulfilled' && pomodorosRes.value.ok) {
+        const presets = await pomodorosRes.value.json()
+        setPomodoros(presets)
+        setSelectedPomodoro(current => current || presets[0] || null)
+      }
+      if (subjectsRes.status === 'fulfilled' && subjectsRes.value.ok) {
+        setSubjects(await subjectsRes.value.json())
+      }
+    } catch (err) {
+      console.error('refreshData error', err)
     }
   }
 
@@ -218,7 +227,7 @@ function App() {
   }
 
   useEffect(() => {
-    refreshData().catch(() => {})
+    refreshData().catch(() => { })
   }, [user?.id])
 
   useEffect(() => {
@@ -226,7 +235,7 @@ function App() {
     fetch(`${API}/api/tasks`)
       .then(response => response.ok ? response.json() : null)
       .then(data => data && setTasks(data))
-      .catch(() => {})
+      .catch(() => { })
   }, [activePage])
 
   useEffect(() => {
@@ -249,7 +258,7 @@ function App() {
           })
         }
       })
-      .catch(() => {})
+      .catch(() => { })
   }, [user?.id, pomodoros])
 
   useEffect(() => {
@@ -264,20 +273,21 @@ function App() {
       )
       .reduce((total, item) => total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
     setClockSeconds(completedClockSeconds)
-    if (active && clockSession?.id !== active.id) {
-      setClockSession(active)
+    if (active) {
+      if (clockSession?.id !== active.id) {
+        setClockSession(active)
+      }
       const activeStarted = new Date(active.started_at)
       setClockElapsedSeconds(
         localDateKey(activeStarted) === todayKey
           ? Math.max(0, Math.floor((Date.now() - activeStarted.getTime()) / 1000))
           : 0,
       )
-    }
-    if (!active && clockSession) {
+    } else if (clockSession) {
       setClockSession(null)
       setClockElapsedSeconds(0)
     }
-  }, [sessions, user, clockSession])
+  }, [sessions, user])
 
   useEffect(() => {
     if (!clockSession) return
@@ -349,6 +359,47 @@ function App() {
     return mySessions.filter(item => new Date(item.started_at) >= start)
   }, [mySessions])
 
+  const subjectStats = useMemo(() => {
+    const stats = {}
+    mySessions.forEach(session => {
+      const sub = (session.subject || 'General').trim()
+      if (!stats[sub]) {
+        stats[sub] = {
+          totalMinutes: 0,
+          todayMinutes: 0,
+          weekMinutes: 0,
+          sessionCount: 0,
+          topics: {},
+          kinds: {},
+        }
+      }
+      const mins = session.minutes || 0
+      stats[sub].totalMinutes += mins
+      stats[sub].sessionCount += 1
+
+      if (session.started_at && localDateKey(new Date(session.started_at)) === todayKey) {
+        stats[sub].todayMinutes += mins
+      }
+
+      if (session.started_at) {
+        const sessionDate = new Date(session.started_at)
+        const weekAgo = new Date(today)
+        weekAgo.setDate(today.getDate() - 6)
+        weekAgo.setHours(0, 0, 0, 0)
+        if (sessionDate >= weekAgo) {
+          stats[sub].weekMinutes += mins
+        }
+      }
+
+      const topicName = (session.topic || 'General study').trim()
+      stats[sub].topics[topicName] = (stats[sub].topics[topicName] || 0) + mins
+
+      const kindName = (session.mode || 'Pomodoro').trim()
+      stats[sub].kinds[kindName] = (stats[sub].kinds[kindName] || 0) + mins
+    })
+    return stats
+  }, [mySessions, todayKey])
+
   const subjectData = useMemo(() => {
     const totals = {}
     weekSessions.forEach(item => {
@@ -360,13 +411,19 @@ function App() {
   }, [weekSessions])
 
   async function saveSession(payload) {
-    const response = await fetch(`${API}/api/sessions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    })
-    if (response.ok) {
-      await refreshData()
+    try {
+      const response = await fetch(`${API}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (response.ok) {
+        const saved = await response.json()
+        setSessions(prev => [saved, ...prev])
+        await refreshData()
+      }
+    } catch (e) {
+      console.error('Failed to save session', e)
     }
   }
 
@@ -385,7 +442,7 @@ function App() {
         started_at: running ? new Date().toISOString() : null,
         preset_id: selectedPomodoro?.id || null,
       }),
-    }).catch(() => {})
+    }).catch(() => { })
   }
 
   function stopTimer() {
@@ -408,6 +465,7 @@ function App() {
       if (response.ok) {
         const active = await response.json()
         setClockSession(active)
+        setSessions(prev => [active, ...prev])
         setClockSeconds(0)
         await refreshData()
       }
@@ -419,11 +477,14 @@ function App() {
   async function clockOut() {
     if (!clockSession) return
     try {
-      const response = await fetch(`${API}/api/sessions/${clockSession.id}/clock-out`, {
+      const sessionId = clockSession.id
+      setClockSession(null)
+      const response = await fetch(`${API}/api/sessions/${sessionId}/clock-out`, {
         method: 'POST',
       })
       if (response.ok) {
-        setClockSession(null)
+        const ended = await response.json()
+        setSessions(prev => prev.map(s => s.id === ended.id ? ended : s))
         setClockSeconds(0)
         await refreshData()
       }
@@ -507,26 +568,32 @@ function App() {
     setMode('Focus')
   }
 
-  function addChecklist(event) {
+  async function addChecklist(event) {
     event.preventDefault()
-    if (!taskTitle.trim()) return
-    fetch(`${API}/api/tasks`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: user.id,
-        title: taskTitle.trim(),
-        subject: 'Checklist',
-        date: todayKey,
-        start_time: '',
-        end_time: '',
-      }),
-    }).then(response => {
+    if (!taskTitle.trim() || !user) return
+    const title = taskTitle.trim()
+    setTaskTitle('')
+    try {
+      const response = await fetch(`${API}/api/tasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          user_id: user.id,
+          title,
+          subject: 'Checklist',
+          date: todayKey,
+          start_time: '',
+          end_time: '',
+        }),
+      })
       if (response.ok) {
-        setTaskTitle('')
-        refreshData()
+        const newTask = await response.json()
+        setTasks(prev => [...prev, newTask])
+        await refreshData()
       }
-    }).catch(() => {})
+    } catch (err) {
+      console.error('Failed to create task', err)
+    }
   }
 
   function signOut() {
@@ -544,14 +611,42 @@ function App() {
   })
 
   const subjectGroups = useMemo(() => {
-    const groups = {}
-    pomodoros.forEach(preset => {
-      const subject = preset.subject?.trim() || 'General'
-      if (!groups[subject]) groups[subject] = []
-      groups[subject].push(preset)
+    const map = new Map()
+    subjects.forEach(sub => {
+      const key = (sub.name || 'General').trim().toLowerCase()
+      map.set(key, {
+        id: sub.id,
+        name: sub.name.trim(),
+        description: sub.description || '',
+        presets: [],
+      })
     })
-    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b))
-  }, [pomodoros])
+
+    pomodoros.forEach(preset => {
+      const subName = (preset.subject || 'General').trim()
+      const key = subName.toLowerCase()
+      if (!map.has(key)) {
+        map.set(key, {
+          id: null,
+          name: subName,
+          description: '',
+          presets: [],
+        })
+      }
+      map.get(key).presets.push(preset)
+    })
+
+    if (map.size === 0) {
+      map.set('general', {
+        id: null,
+        name: 'General',
+        description: 'General study & focus',
+        presets: [],
+      })
+    }
+
+    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name))
+  }, [subjects, pomodoros])
 
   const pomodoroStats = useMemo(() => {
     const completed = mySessions.filter(item =>
@@ -566,9 +661,9 @@ function App() {
       minutes: Math.floor(seconds / 60),
       selected: selectedPomodoro
         ? completed.filter(item =>
-            item.subject === selectedPomodoro.subject &&
-            item.topic === (selectedPomodoro.topic || selectedPomodoro.name)
-          ).length
+          item.subject === selectedPomodoro.subject &&
+          item.topic === (selectedPomodoro.topic || selectedPomodoro.name)
+        ).length
         : 0,
     }
   }, [mySessions, todayKey, selectedPomodoro])
@@ -615,6 +710,11 @@ function App() {
   const selectedMember = users.find(member => member.id === selectedMemberId) || null
   const memberSessionRange = useMemo(() => {
     if (!selectedMember) return []
+    if (memberPeriod === 'Date') {
+      return sessions
+        .filter(item => item.user_id === selectedMember.id && item.started_at && localDateKey(new Date(item.started_at)) === memberDate)
+        .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))
+    }
     const now = new Date()
     const cutoff = new Date(now)
     if (memberPeriod === 'Today') cutoff.setHours(0, 0, 0, 0)
@@ -624,7 +724,7 @@ function App() {
     return sessions
       .filter(item => item.user_id === selectedMember.id && new Date(item.started_at) >= cutoff)
       .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))
-  }, [sessions, selectedMember, memberPeriod])
+  }, [sessions, selectedMember, memberPeriod, memberDate])
 
   const memberStats = useMemo(() => {
     if (!selectedMember) return null
@@ -654,7 +754,6 @@ function App() {
           ['Timer', Timer],
           ['Calendar', CalendarDays],
           ['Syllabus', BookOpen],
-          ['Checklists', ListChecks],
           ['Group', Users],
         ].map(([label, Icon]) => (
           <button
@@ -724,7 +823,7 @@ function App() {
       <main className="workspace">
         <header className="topbar">
           <nav>
-            {['Overview', 'Dashboard', 'Calendar', 'Syllabus', 'Checklists', 'Group'].map(label => (
+            {['Overview', 'Timer', 'Calendar', 'Syllabus', 'Group'].map(label => (
               <button key={label} className={activePage === label ? 'top-link active' : 'top-link'} onClick={() => setActivePage(label)}>
                 {label}
               </button>
@@ -830,24 +929,28 @@ function App() {
                     <div key={task.id} className={task.done ? 'task done' : 'task'}>
                       <button
                         className="task-toggle"
-                        onClick={() => {
-                          fetch(`${API}/api/tasks/${task.id}`, { method: 'PATCH' })
-                            .then(response => {
-                              if (response.ok) refreshData()
-                            })
-                            .catch(() => {})
+                        onClick={async () => {
+                          setTasks(prev => prev.map(item => item.id === task.id ? { ...item, done: !item.done } : item))
+                          try {
+                            await fetch(`${API}/api/tasks/${task.id}`, { method: 'PATCH' })
+                            await refreshData()
+                          } catch (err) {
+                            console.error('Failed to toggle task', err)
+                          }
                         }}
                       >
                         <span>{task.done && <Check size={12} />}</span><strong>{task.title}</strong>
                       </button>
                       <button
                         className="task-delete"
-                        onClick={() => {
-                          fetch(`${API}/api/tasks/${task.id}`, { method: 'DELETE' })
-                            .then(response => {
-                              if (response.ok) refreshData()
-                            })
-                            .catch(() => {})
+                        onClick={async () => {
+                          setTasks(prev => prev.filter(item => item.id !== task.id))
+                          try {
+                            await fetch(`${API}/api/tasks/${task.id}`, { method: 'DELETE' })
+                            await refreshData()
+                          } catch (err) {
+                            console.error('Failed to delete task', err)
+                          }
                         }}
                         aria-label={`Delete ${task.title}`}
                         title="Delete task"
@@ -861,22 +964,141 @@ function App() {
               </section>
 
               <section className="content-card subject-card">
-                <div className="card-heading"><div><p>LAST 7 DAYS</p><h2>Subject mix</h2></div></div>
-                {subjectData.length ? <div className="subject-vertical-chart">
-                  {subjectData.map((item, index) => {
-                    const maxHours = Math.max(...subjectData.map(subject => Number(subject.hours)))
-                    const height = maxHours ? (Number(item.hours) / maxHours) * 100 : 0
+                <div className="card-heading">
+                  <div>
+                    <p>TIME SPENT</p>
+                    <h2>Subject overview</h2>
+                  </div>
+                  <select
+                    className="subject-filter-select"
+                    value={dashboardSubject}
+                    onChange={e => setDashboardSubject(e.target.value)}
+                  >
+                    <option value="ALL">All subjects</option>
+                    {subjectGroups.map(group => (
+                      <option key={group.name} value={group.name}>{group.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {dashboardSubject !== 'ALL' ? (
+                  (() => {
+                    const stats = subjectStats[dashboardSubject] || {
+                      totalMinutes: 0,
+                      todayMinutes: 0,
+                      weekMinutes: 0,
+                      sessionCount: 0,
+                      topics: {},
+                      kinds: {},
+                    }
+                    const totalHours = (stats.totalMinutes / 60).toFixed(1)
+                    const todayHours = (stats.todayMinutes / 60).toFixed(1)
+                    const topicsList = Object.entries(stats.topics || {}).sort((a, b) => b[1] - a[1])
+                    const kindsList = Object.entries(stats.kinds || {}).sort((a, b) => b[1] - a[1])
+
                     return (
-                      <div className="subject-vertical-column" key={item.name}>
-                        <span className="vertical-hour">{item.hours}h</span>
-                        <div className="subject-vertical-track">
-                          <span className={`subject-vertical-bar bar-${index % 5}`} style={{ height: `${height}%` }} />
+                      <div className="subject-focus-view">
+                        <div className="subject-focus-header">
+                          <div className="subject-focus-total">
+                            <strong>{totalHours}h</strong>
+                            <span>total spent on {dashboardSubject}</span>
+                          </div>
+                          <div className="subject-stat-pills">
+                            <div><span>Today</span><strong>{todayHours}h</strong></div>
+                            <div><span>Sessions</span><strong>{stats.sessionCount}</strong></div>
+                          </div>
                         </div>
-                        <strong>{item.name}</strong>
+
+                        {kindsList.length > 0 && (
+                          <div className="subject-kinds-section">
+                            <p className="topics-subheading">Time by work kind</p>
+                            <div className="subject-kinds-chips">
+                              {kindsList.map(([kind, mins]) => {
+                                const percent = stats.totalMinutes ? Math.round((mins / stats.totalMinutes) * 100) : 0
+                                return (
+                                  <div className="kind-chip" key={kind}>
+                                    <span className="kind-name">{kind}</span>
+                                    <strong className="kind-time">{(mins / 60).toFixed(1)}h</strong>
+                                    <small className="kind-pct">{percent}%</small>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {topicsList.length > 0 ? (
+                          <div className="subject-topics-section">
+                            <p className="topics-subheading">Topics covered</p>
+                            <div className="subject-topics-list">
+                              {topicsList.slice(0, 4).map(([topic, mins]) => {
+                                const percent = stats.totalMinutes ? Math.round((mins / stats.totalMinutes) * 100) : 0
+                                return (
+                                  <div className="subject-topic-row" key={topic}>
+                                    <div className="topic-meta">
+                                      <strong>{topic}</strong>
+                                      <span>{(mins / 60).toFixed(1)}h ({percent}%)</span>
+                                    </div>
+                                    <div className="topic-bar-track">
+                                      <span className="topic-bar-fill" style={{ width: `${percent}%` }} />
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          !kindsList.length && <p className="empty-state">No sessions logged for {dashboardSubject} yet.</p>
+                        )}
                       </div>
                     )
-                  })}
-                </div> : <p className="empty-state">No study sessions recorded.</p>}
+                  })()
+                ) : (
+                  <div className="subject-all-view">
+                    {subjectGroups.length > 0 ? (
+                      <div className="subject-breakdown-list">
+                        {subjectGroups.map(group => {
+                          const stats = subjectStats[group.name] || { totalMinutes: 0, sessionCount: 0, kinds: {} }
+                          const hours = (stats.totalMinutes / 60).toFixed(1)
+                          const maxMins = Math.max(1, ...Object.values(subjectStats).map(s => s.totalMinutes || 0))
+                          const pct = Math.min(100, Math.round((stats.totalMinutes / maxMins) * 100))
+                          const topKinds = Object.entries(stats.kinds || {})
+                            .sort((a, b) => b[1] - a[1])
+                            .slice(0, 2)
+                            .map(([k, m]) => `${(m / 60).toFixed(1)}h ${k}`)
+                            .join(', ')
+
+                          return (
+                            <div
+                              key={group.name}
+                              className="subject-breakdown-row"
+                              onClick={() => setDashboardSubject(group.name)}
+                              role="button"
+                              tabIndex={0}
+                              title={`View ${group.name} breakdown`}
+                            >
+                              <div className="subject-name-col">
+                                <strong>{group.name}</strong>
+                                <span>
+                                  {stats.sessionCount} session{stats.sessionCount === 1 ? '' : 's'}
+                                  {topKinds ? ` · ${topKinds}` : ''}
+                                </span>
+                              </div>
+                              <div className="subject-time-col">
+                                <strong>{hours}h</strong>
+                                <div className="subject-mini-track">
+                                  <span className="subject-mini-fill" style={{ width: `${pct}%` }} />
+                                </div>
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : (
+                      <p className="empty-state">No subjects recorded yet.</p>
+                    )}
+                  </div>
+                )}
               </section>
             </div>
           </div>
@@ -892,7 +1114,6 @@ function App() {
                       <p className="eyebrow">FOCUS TIMER</p>
                       <h2>Timer workspace</h2>
                     </div>
-                    <button onClick={() => setShowSettings(true)}><Plus size={15} /> New Pomodoro</button>
                   </header>
                   <div className="pomodoro-stats">
                     <div><span>Completed today</span><strong>{pomodoroStats.count}</strong></div>
@@ -917,105 +1138,173 @@ function App() {
                     <section className="pomodoro-library">
                       <div className="library-heading">
                         <div><p className="eyebrow">SUBJECT POMODOROS</p><h3>{subjectGroups.length} subjects</h3></div>
+                        <div className="timer-header-actions">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => {
+                              setEditingSubject(null)
+                              setShowSubjectModal(true)
+                            }}
+                          >
+                            <Plus size={13} /> New Subject
+                          </button>
+                        </div>
                       </div>
                       <div className="subject-pomodoro-list">
-                        {subjectGroups.map(([subject, presets], index) => (
-                          <section className="subject-pomodoro" key={subject}>
-                            <header>
-                              <div className={`subject-index subject-index-${index % 5}`}>{subject.slice(0, 1).toUpperCase()}</div>
-                              <div><strong>{subject}</strong><span>{presets.length} Pomodoro{presets.length === 1 ? '' : 's'}</span></div>
-                            </header>
-                            <div className="subject-pomodoro-items">
-                              {presets.map(preset => (
-                                <div
-                                  className={selectedPomodoro?.id === preset.id ? 'preset-card selected' : 'preset-card'}
-                                  key={preset.id}
-                                  onClick={() => selectPomodoro(preset)}
-                                  role="button"
-                                  tabIndex={0}
-                                  onKeyDown={event => {
-                                    if (event.key === 'Enter' || event.key === ' ') selectPomodoro(preset)
-                                  }}
-                                >
-                                  {editingPomodoro?.id === preset.id ? (
-                                    <form className="preset-edit-form" onSubmit={savePomodoroEdit} onClick={event => event.stopPropagation()}>
-                                      <input
-                                        value={editingPomodoro.name}
-                                        onChange={event => setEditingPomodoro(current => ({ ...current, name: event.target.value }))}
-                                        aria-label="Pomodoro title"
-                                      />
-                                      <input
-                                        value={editingPomodoro.topic || ''}
-                                        onChange={event => setEditingPomodoro(current => ({ ...current, topic: event.target.value }))}
-                                        aria-label="Topic"
-                                      />
-                                      <input
-                                        className="preset-subtasks-input"
-                                        value={(editingPomodoro.sub_tasks || []).join(', ')}
-                                        onChange={event => setEditingPomodoro(current => ({
-                                          ...current,
-                                          sub_tasks: event.target.value.split(',').map(value => value.trim()).filter(Boolean),
-                                        }))}
-                                        aria-label="Small tasks, separated by commas"
-                                        placeholder="Small tasks, separated by commas"
-                                      />
-                                      <div>
-                                        <input type="number" min="1" value={editingPomodoro.focus_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, focus_minutes: Number(event.target.value) }))} aria-label="Focus minutes" />
-                                        <input type="number" min="1" value={editingPomodoro.break_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, break_minutes: Number(event.target.value) }))} aria-label="Break minutes" />
-                                        <button type="submit">Save</button>
-                                        <button type="button" onClick={() => setEditingPomodoro(null)}>Cancel</button>
-                                      </div>
-                                    </form>
-                                  ) : (
-                                    <>
-                                      <div>
-                                        <strong>{preset.name}</strong>
-                                        <span>
-                                          {preset.topic || 'General topic'} · {getPresetStats(preset).count} done · {getPresetStats(preset).minutes} min
-                                        </span>
-                                        {(preset.sub_tasks || []).length > 0 && (
-                                          <div className="preset-subtasks">
-                                            {preset.sub_tasks.slice(0, 3).map(task => (
-                                              <span key={task}>✓ {task}</span>
-                                            ))}
-                                          </div>
-                                        )}
-                                      </div>
-                                      <div className="preset-duration">
-                                        <strong>{preset.focus_minutes}</strong>
-                                        <span>min focus</span>
-                                      </div>
-                                      <div className="preset-actions">
-                                        <button
-                                          type="button"
-                                          onClick={event => {
-                                            event.stopPropagation()
-                                            beginEditingPomodoro(preset)
-                                          }}
-                                          aria-label={`Edit ${preset.name}`}
-                                        >
-                                          <Settings size={12} />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="preset-delete"
-                                          onClick={event => {
-                                            event.stopPropagation()
-                                            deletePomodoro(preset.id)
-                                          }}
-                                          aria-label={`Delete ${preset.name}`}
-                                        >
-                                          ×
-                                        </button>
-                                      </div>
-                                    </>
+                        {subjectGroups.map((group, index) => {
+                          const stats = subjectStats[group.name]
+                          const totalHours = stats?.totalMinutes ? (stats.totalMinutes / 60).toFixed(1) : 0
+                          const kindsList = Object.entries(stats?.kinds || {}).sort((a, b) => b[1] - a[1])
+
+                          return (
+                            <section className="subject-pomodoro" key={group.name}>
+                              <header>
+                                <div className={`subject-index subject-index-${index % 5}`}>{group.name.slice(0, 1).toUpperCase()}</div>
+                                <div className="subject-header-info">
+                                  <strong>{group.name}</strong>
+                                  {group.description && <span className="subject-header-desc">{group.description}</span>}
+                                  <span className="subject-pomodoro-count">
+                                    {group.presets.length} Pomodoro{group.presets.length === 1 ? '' : 's'}
+                                    {' · '}
+                                    <strong>{totalHours}h logged</strong>
+                                    {kindsList.length > 0 && (
+                                      <span className="subject-kinds-inline">
+                                        {' (' + kindsList.map(([k, m]) => `${(m / 60).toFixed(1)}h ${k}`).join(', ') + ')'}
+                                      </span>
+                                    )}
+                                  </span>
+                                </div>
+                                <div className="subject-header-actions">
+                                  <button
+                                    type="button"
+                                    className="add-preset-to-subject-btn"
+                                    title={`Add Pomodoro to ${group.name}`}
+                                    onClick={() => {
+                                      setPomodoroSubjectTarget(group.name)
+                                      setShowSettings(true)
+                                    }}
+                                  >
+                                    <Plus size={13} /> Add Pomodoro
+                                  </button>
+                                  {group.id && (
+                                    <button
+                                      type="button"
+                                      className="subject-delete-btn"
+                                      title={`Delete ${group.name}`}
+                                      onClick={() => deleteSubject(group.id)}
+                                    >
+                                      ×
+                                    </button>
                                   )}
                                 </div>
-                              ))}
-                            </div>
-                          </section>
-                        ))}
-                        {!pomodoros.length && <p className="empty-state">Create your first subject Pomodoro below.</p>}
+                              </header>
+                              <div className="subject-pomodoro-items">
+                                {group.presets.map(preset => (
+                                  <div
+                                    className={selectedPomodoro?.id === preset.id ? 'preset-card selected' : 'preset-card'}
+                                    key={preset.id}
+                                    onClick={() => selectPomodoro(preset)}
+                                    role="button"
+                                    tabIndex={0}
+                                    onKeyDown={event => {
+                                      if (event.key === 'Enter' || event.key === ' ') selectPomodoro(preset)
+                                    }}
+                                  >
+                                    {editingPomodoro?.id === preset.id ? (
+                                      <form className="preset-edit-form" onSubmit={savePomodoroEdit} onClick={event => event.stopPropagation()}>
+                                        <input
+                                          value={editingPomodoro.name}
+                                          onChange={event => setEditingPomodoro(current => ({ ...current, name: event.target.value }))}
+                                          aria-label="Pomodoro title"
+                                        />
+                                        <input
+                                          value={editingPomodoro.topic || ''}
+                                          onChange={event => setEditingPomodoro(current => ({ ...current, topic: event.target.value }))}
+                                          aria-label="Topic"
+                                        />
+                                        <input
+                                          className="preset-subtasks-input"
+                                          value={(editingPomodoro.sub_tasks || []).join(', ')}
+                                          onChange={event => setEditingPomodoro(current => ({
+                                            ...current,
+                                            sub_tasks: event.target.value.split(',').map(value => value.trim()).filter(Boolean),
+                                          }))}
+                                          aria-label="Small tasks, separated by commas"
+                                          placeholder="Small tasks, separated by commas"
+                                        />
+                                        <div>
+                                          <input type="number" min="1" value={editingPomodoro.focus_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, focus_minutes: Number(event.target.value) }))} aria-label="Focus minutes" />
+                                          <input type="number" min="1" value={editingPomodoro.break_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, break_minutes: Number(event.target.value) }))} aria-label="Break minutes" />
+                                          <button type="submit">Save</button>
+                                          <button type="button" onClick={() => setEditingPomodoro(null)}>Cancel</button>
+                                        </div>
+                                      </form>
+                                    ) : (
+                                      <>
+                                        <div>
+                                          <strong>{preset.name}</strong>
+                                          <span>
+                                            {preset.topic || 'General topic'} · {getPresetStats(preset).count} done · {getPresetStats(preset).minutes} min
+                                          </span>
+                                          {(preset.sub_tasks || []).length > 0 && (
+                                            <div className="preset-subtasks">
+                                              {preset.sub_tasks.slice(0, 3).map(task => (
+                                                <span key={task}>✓ {task}</span>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                        <div className="preset-duration">
+                                          <strong>{preset.focus_minutes}</strong>
+                                          <span>min focus</span>
+                                        </div>
+                                        <div className="preset-actions">
+                                          <button
+                                            type="button"
+                                            onClick={event => {
+                                              event.stopPropagation()
+                                              beginEditingPomodoro(preset)
+                                            }}
+                                            aria-label={`Edit ${preset.name}`}
+                                          >
+                                            <Settings size={12} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="preset-delete"
+                                            onClick={event => {
+                                              event.stopPropagation()
+                                              deletePomodoro(preset.id)
+                                            }}
+                                            aria-label={`Delete ${preset.name}`}
+                                          >
+                                            ×
+                                          </button>
+                                        </div>
+                                      </>
+                                    )}
+                                  </div>
+                                ))}
+                                {!group.presets.length && (
+                                  <div className="empty-subject-presets">
+                                    <span>No Pomodoros created for {group.name} yet.</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setPomodoroSubjectTarget(group.name)
+                                        setShowSettings(true)
+                                      }}
+                                    >
+                                      <Plus size={12} /> Add Pomodoro
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </section>
+                          )
+                        })}
+                        {!subjectGroups.length && <p className="empty-state">No subjects yet. Click "+ New Subject" to create one.</p>}
                       </div>
                     </section>
 
@@ -1023,289 +1312,325 @@ function App() {
                 </div>
               )
               : activePage === 'Syllabus'
-              ? <Syllabus userId={user.id} />
-              : activePage === 'Group'
-              ? (
-                <div className="group-workspace">
-                  <header className="group-header">
-                    <div>
-                      <p className="eyebrow">STUDY GROUP</p>
-                      <h2>{selectedMember ? selectedMember.name : 'Group members'}</h2>
-                    </div>
-                    {selectedMember && (
-                      <button
-                        className="group-back"
-                        onClick={() => setSelectedMemberId(null)}
-                        aria-label="Back to all group members"
-                        title="Back to all members"
-                      >
-                        <ArrowLeft size={16} />
-                      </button>
-                    )}
-                  </header>
-
-                  {!selectedMember ? (
-                    <div className="group-member-grid">
-                      {users.map(member => {
-                        const memberSessions = sessions.filter(item => item.user_id === member.id)
-                        const memberSeconds = memberSessions.reduce((total, item) =>
-                          total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
-                        return (
+                ? <Syllabus userId={user.id} />
+                : activePage === 'Group'
+                  ? (
+                    <div className="group-workspace">
+                      <header className="group-header">
+                        <div>
+                          <p className="eyebrow">STUDY GROUP</p>
+                          <h2>{selectedMember ? selectedMember.name : 'Group members'}</h2>
+                        </div>
+                        {selectedMember && (
                           <button
-                            className="group-member-card"
-                            key={member.id}
-                            onClick={() => setSelectedMemberId(member.id)}
+                            className="group-back"
+                            onClick={() => setSelectedMemberId(null)}
+                            aria-label="Back to all group members"
+                            title="Back to all members"
                           >
-                            <div className="group-member-avatar">
-                              {typeof member.avatar === 'string' && member.avatar.startsWith('http')
-                                ? <img src={member.avatar} alt="" />
-                                : member.avatar?.[0] || member.name?.[0]
+                            <ArrowLeft size={16} />
+                          </button>
+                        )}
+                      </header>
+
+                      {!selectedMember ? (
+                        <div className="group-member-grid">
+                          {users.map(member => {
+                            const memberSessions = sessions.filter(item => item.user_id === member.id)
+                            const memberSeconds = memberSessions.reduce((total, item) =>
+                              total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
+                            return (
+                              <button
+                                className="group-member-card"
+                                key={member.id}
+                                onClick={() => setSelectedMemberId(member.id)}
+                              >
+                                <div className="group-member-avatar">
+                                  {typeof member.avatar === 'string' && member.avatar.startsWith('http')
+                                    ? <img src={member.avatar} alt="" />
+                                    : member.avatar?.[0] || member.name?.[0]
+                                  }
+                                </div>
+                                <div className="group-member-copy">
+                                  <strong>{member.name}</strong>
+                                  <span>{member.streak ? `${member.streak} day streak` : 'No streak yet'}</span>
+                                </div>
+                                <div className="group-member-stats">
+                                  <span><strong>{formatDuration(memberSeconds)}</strong> tracked</span>
+                                  <span><strong>{member.xp || 0}</strong> XP</span>
+                                </div>
+                              </button>
+                            )
+                          })}
+                          {!users.length && <p className="empty-state">No group members yet.</p>}
+                        </div>
+                      ) : (
+                        <div className="member-detail">
+                          <div className="member-detail-profile">
+                            <div className="group-member-avatar large">
+                              {typeof selectedMember.avatar === 'string' && selectedMember.avatar.startsWith('http')
+                                ? <img src={selectedMember.avatar} alt="" />
+                                : selectedMember.avatar?.[0] || selectedMember.name?.[0]
                               }
                             </div>
-                            <div className="group-member-copy">
-                              <strong>{member.name}</strong>
-                              <span>{member.streak ? `${member.streak} day streak` : 'No streak yet'}</span>
+                            <div>
+                              <strong>{selectedMember.name}</strong>
+                              <span>{selectedMember.email}</span>
                             </div>
-                            <div className="group-member-stats">
-                              <span><strong>{formatDuration(memberSeconds)}</strong> tracked</span>
-                              <span><strong>{member.xp || 0}</strong> XP</span>
-                            </div>
-                          </button>
-                        )
-                      })}
-                      {!users.length && <p className="empty-state">No group members yet.</p>}
-                    </div>
-                  ) : (
-                    <div className="member-detail">
-                      <div className="member-detail-profile">
-                        <div className="group-member-avatar large">
-                          {typeof selectedMember.avatar === 'string' && selectedMember.avatar.startsWith('http')
-                            ? <img src={selectedMember.avatar} alt="" />
-                            : selectedMember.avatar?.[0] || selectedMember.name?.[0]
-                          }
-                        </div>
-                        <div>
-                          <strong>{selectedMember.name}</strong>
-                          <span>{selectedMember.email}</span>
-                        </div>
-                        <div className="member-period">
-                          {['Today', '7 days', '30 days', 'All'].map(period => (
-                            <button
-                              className={memberPeriod === period ? 'active' : ''}
-                              key={period}
-                              onClick={() => setMemberPeriod(period)}
-                            >
-                              {period}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="member-stat-grid">
-                        <div><span>Tracked time</span><strong>{formatDuration(memberStats?.seconds || 0)}</strong></div>
-                        <div><span>Study sessions</span><strong>{memberSessionRange.length}</strong></div>
-                        <div><span>Pomodoros</span><strong>{memberStats?.completedPomodoros || 0}</strong></div>
-                        <div><span>XP</span><strong>{selectedMember.xp || 0}</strong></div>
-                      </div>
-
-                      <div className="member-detail-grid">
-                        <section className="member-panel">
-                          <div className="member-panel-heading"><p className="eyebrow">SUBJECTS</p><h3>Time by subject</h3></div>
-                          {memberStats?.subjects.length ? memberStats.subjects.map(subject => (
-                            <div className="member-subject-row" key={subject.name}>
-                              <strong>{subject.name}</strong>
-                              <span>{formatDuration(subject.seconds)}</span>
-                              <div><span style={{ width: `${memberStats.seconds ? Math.max(5, subject.seconds / memberStats.seconds * 100) : 0}%` }} /></div>
-                            </div>
-                          )) : <p className="empty-state">No sessions in this period.</p>}
-                        </section>
-
-                        <section className="member-panel">
-                          <div className="member-panel-heading"><p className="eyebrow">CLOCK LOG</p><h3>Working sessions</h3></div>
-                          <div className="member-session-list">
-                            {memberSessionRange.slice(0, 12).map(item => (
-                              <div className="member-session" key={item.id}>
-                                <div>
-                                  <strong>{item.subject}</strong>
-                                  <span>{item.topic}</span>
-                                </div>
-                                <div>
-                                  <strong>{formatDuration(item.seconds ?? ((item.minutes || 0) * 60))}</strong>
-                                  <span>{new Date(item.started_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
-                                </div>
+                            <div className="member-period">
+                              {['Today', '7 days', '30 days', 'All'].map(period => (
+                                <button
+                                  className={memberPeriod === period ? 'active' : ''}
+                                  key={period}
+                                  onClick={() => setMemberPeriod(period)}
+                                >
+                                  {period}
+                                </button>
+                              ))}
+                              <div className={`member-date-picker-wrap ${memberPeriod === 'Date' ? 'active' : ''}`}>
+                                <input
+                                  type="date"
+                                  className="member-date-input"
+                                  value={memberDate}
+                                  max={todayKey}
+                                  onChange={event => {
+                                    setMemberDate(event.target.value)
+                                    setMemberPeriod('Date')
+                                  }}
+                                  title="Filter by specific date"
+                                />
                               </div>
-                            ))}
-                            {!memberSessionRange.length && <p className="empty-state">No clock or Pomodoro entries yet.</p>}
+                            </div>
                           </div>
-                        </section>
 
-                        <section className="member-panel">
-                          <div className="member-panel-heading"><p className="eyebrow">CHECKLIST</p><h3>Today’s tasks</h3></div>
-                          {tasks.filter(task => task.user_id === selectedMember.id).slice(0, 8).map(task => (
-                            <div className={task.done ? 'member-task done' : 'member-task'} key={task.id}>
-                              <span>{task.done ? '✓' : ''}</span>
-                              <strong>{task.title}</strong>
-                            </div>
-                          ))}
-                          {!tasks.some(task => task.user_id === selectedMember.id) && <p className="empty-state">No tasks added.</p>}
-                        </section>
+                          <div className="member-stat-grid">
+                            <div><span>Tracked time</span><strong>{formatDuration(memberStats?.seconds || 0)}</strong></div>
+                            <div><span>Study sessions</span><strong>{memberSessionRange.length}</strong></div>
+                            <div><span>Pomodoros</span><strong>{memberStats?.completedPomodoros || 0}</strong></div>
+                            <div><span>XP</span><strong>{selectedMember.xp || 0}</strong></div>
+                          </div>
 
-                        <section className="member-panel">
-                          <div className="member-panel-heading"><p className="eyebrow">POMODOROS</p><h3>Preset library</h3></div>
-                          {pomodoros.filter(preset => preset.user_id === selectedMember.id).map(preset => (
-                            <div className="member-pomodoro" key={preset.id}>
-                              <div><strong>{preset.name}</strong><span>{preset.subject}{preset.topic ? ` · ${preset.topic}` : ''}</span></div>
-                              <strong>{preset.focus_minutes}<small>m</small></strong>
+                          <div className="member-detail-grid">
+                            <section className="member-panel">
+                              <div className="member-panel-heading"><p className="eyebrow">SUBJECTS</p><h3>Time by subject</h3></div>
+                              {memberStats?.subjects.length ? memberStats.subjects.map(subject => (
+                                <div className="member-subject-row" key={subject.name}>
+                                  <strong>{subject.name}</strong>
+                                  <span>{formatDuration(subject.seconds)}</span>
+                                  <div><span style={{ width: `${memberStats.seconds ? Math.max(5, subject.seconds / memberStats.seconds * 100) : 0}%` }} /></div>
+                                </div>
+                              )) : <p className="empty-state">No sessions in this period.</p>}
+                            </section>
+
+                            <section className="member-panel">
+                              <div className="member-panel-heading"><p className="eyebrow">CLOCK LOG</p><h3>Working sessions</h3></div>
+                              <div className="member-session-list">
+                                {memberSessionRange.slice(0, 12).map(item => (
+                                  <div className="member-session" key={item.id}>
+                                    <div>
+                                      <strong>{item.subject}</strong>
+                                      <span>{item.topic}</span>
+                                    </div>
+                                    <div>
+                                      <strong>{formatDuration(item.seconds ?? ((item.minutes || 0) * 60))}</strong>
+                                      <span>{new Date(item.started_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
+                                    </div>
+                                  </div>
+                                ))}
+                                {!memberSessionRange.length && <p className="empty-state">No clock or Pomodoro entries yet.</p>}
+                              </div>
+                            </section>
+
+                            <section className="member-panel">
+                              <div className="member-panel-heading"><p className="eyebrow">CHECKLIST</p><h3>Today’s tasks</h3></div>
+                              {tasks.filter(task => task.user_id === selectedMember.id).slice(0, 8).map(task => (
+                                <div className={task.done ? 'member-task done' : 'member-task'} key={task.id}>
+                                  <span>{task.done ? '✓' : ''}</span>
+                                  <strong>{task.title}</strong>
+                                </div>
+                              ))}
+                              {!tasks.some(task => task.user_id === selectedMember.id) && <p className="empty-state">No tasks added.</p>}
+                            </section>
+
+                            <section className="member-panel">
+                              <div className="member-panel-heading"><p className="eyebrow">POMODOROS</p><h3>Preset library</h3></div>
+                              {pomodoros.filter(preset => preset.user_id === selectedMember.id).map(preset => (
+                                <div className="member-pomodoro" key={preset.id}>
+                                  <div><strong>{preset.name}</strong><span>{preset.subject}{preset.topic ? ` · ${preset.topic}` : ''}</span></div>
+                                  <strong>{preset.focus_minutes}<small>m</small></strong>
+                                </div>
+                              ))}
+                              {!pomodoros.some(preset => preset.user_id === selectedMember.id) && <p className="empty-state">No Pomodoro presets created.</p>}
+                            </section>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )
+                  : activePage === 'Calendar'
+                    ? (
+                      <div className="month-calendar">
+                        <header className="month-header">
+                          <div>
+                            <p className="eyebrow">SHARED CALENDAR</p>
+                            <h2>
+                              {calendarMonth.toLocaleDateString(undefined, { month: 'long' })}{' '}
+                              {calendarMonth.getFullYear()}
+                            </h2>
+                          </div>
+                          <div className="month-actions">
+                            <button onClick={() => setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1))}>Today</button>
+                            <button onClick={() => {
+                              setCalendarEventDate(localDateKey(new Date()))
+                              setEditingCalendarEvent(null)
+                              setShowCalendarEvent(true)
+                            }}>Add event</button>
+                            <div>
+                              <button onClick={() => moveCalendarMonth(-1)} aria-label="Previous month"><ChevronLeft size={16} /></button>
+                              <button onClick={() => moveCalendarMonth(1)} aria-label="Next month"><ChevronRight size={16} /></button>
                             </div>
+                          </div>
+                        </header>
+                        <div className="month-weekdays">
+                          {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(day => (
+                            <div className="month-weekday" key={day}>{day}</div>
                           ))}
-                          {!pomodoros.some(preset => preset.user_id === selectedMember.id) && <p className="empty-state">No Pomodoro presets created.</p>}
-                        </section>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )
-              : activePage === 'Calendar'
-              ? (
-                <div className="month-calendar">
-                  <header className="month-header">
-                    <div>
-                      <p className="eyebrow">SHARED CALENDAR</p>
-                      <h2>
-                        {calendarMonth.toLocaleDateString(undefined, { month: 'long' })}{' '}
-                        {calendarMonth.getFullYear()}
-                      </h2>
-                    </div>
-                    <div className="month-actions">
-                      <button onClick={() => setCalendarMonth(new Date(today.getFullYear(), today.getMonth(), 1))}>Today</button>
-                      <button onClick={() => {
-                        setCalendarEventDate(localDateKey(new Date()))
-                        setEditingCalendarEvent(null)
-                        setShowCalendarEvent(true)
-                      }}>Add event</button>
-                      <div>
-                        <button onClick={() => moveCalendarMonth(-1)} aria-label="Previous month"><ChevronLeft size={16} /></button>
-                        <button onClick={() => moveCalendarMonth(1)} aria-label="Next month"><ChevronRight size={16} /></button>
-                      </div>
-                    </div>
-                  </header>
-                  <div className="month-weekdays">
-                    {['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(day => (
-                      <div className="month-weekday" key={day}>{day}</div>
-                    ))}
-                  </div>
-                  <div className="month-grid">
-                    {monthDays.map(date => {
-                      const key = localDateKey(date)
-                      const daySessions = sessions.filter(item => item.started_at && localDateKey(new Date(item.started_at)) === key)
-                      const dayEvents = calendarEvents.filter(item =>
-                        key >= item.date &&
-                        key <= (item.end_date || item.date)
-                      )
-                      const inMonth = date.getMonth() === calendarMonth.getMonth()
-                      const isToday = key === todayKey
-                      const entryCount = daySessions.length + dayEvents.length
-                      return (
-                        <div
-                          className={`month-day${inMonth ? '' : ' outside'}${isToday ? ' today' : ''}${entryCount >= 4 ? ' dense' : entryCount >= 2 ? ' medium' : ''}`}
-                          key={key}
-                          onDoubleClick={() => {
-                            setCalendarEventDate(key)
-                            setEditingCalendarEvent(null)
-                            setShowCalendarEvent(true)
-                          }}
-                        >
-                          <div className="month-day-number">{date.getDate()}</div>
-                          <div className="month-entries">
-                            {daySessions.map(item => (
-                              <button className="calendar-entry session-entry" key={`session-${item.id}`} title={`${item.topic} — ${item.minutes} min`}>
-                                <span>{item.minutes}m</span>
-                                <strong>{item.subject}</strong>
-                              </button>
-                            ))}
-                            {dayEvents.map(item => (
-                              <button
-                                className={`calendar-plan-entry${item.done ? ' done' : ''}`}
-                                key={`event-${item.id}`}
-                                title={item.title}
-                                onDoubleClick={event => {
-                                  event.stopPropagation()
-                                  setCalendarEventDate(item.date)
-                                  setEditingCalendarEvent(item)
+                        </div>
+                        <div className="month-grid">
+                          {monthDays.map(date => {
+                            const key = localDateKey(date)
+                            const dayEvents = calendarEvents.filter(item =>
+                              key >= item.date &&
+                              key <= (item.end_date || item.date)
+                            )
+                            const inMonth = date.getMonth() === calendarMonth.getMonth()
+                            const isToday = key === todayKey
+                            const entryCount = dayEvents.length
+                            return (
+                              <div
+                                className={`month-day${inMonth ? '' : ' outside'}${isToday ? ' today' : ''}${entryCount >= 4 ? ' dense' : entryCount >= 2 ? ' medium' : ''}`}
+                                key={key}
+                                onDoubleClick={() => {
+                                  setCalendarEventDate(key)
+                                  setEditingCalendarEvent(null)
                                   setShowCalendarEvent(true)
                                 }}
                               >
-                                {item.start_time && <span>{item.start_time}{item.end_time ? `–${item.end_time}` : ''}</span>}
-                                <strong>{item.title}</strong>
-                                {item.subject && <small>{item.subject}</small>}
-                              </button>
-                            ))}
-                          </div>
+                                <div className="month-day-number">{date.getDate()}</div>
+                                <div className="month-entries">
+                                  {dayEvents.map(item => (
+                                    <button
+                                      className={`calendar-plan-entry${item.done ? ' done' : ''}`}
+                                      key={`event-${item.id}`}
+                                      title={item.title}
+                                      onDoubleClick={event => {
+                                        event.stopPropagation()
+                                        setCalendarEventDate(item.date)
+                                        setEditingCalendarEvent(item)
+                                        setShowCalendarEvent(true)
+                                      }}
+                                    >
+                                      {item.start_time && <span>{item.start_time}{item.end_time ? `–${item.end_time}` : ''}</span>}
+                                      <strong>{item.title}</strong>
+                                      {item.subject && <small>{item.subject}</small>}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )
+                          })}
                         </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              )
-              : <><p className="eyebrow">{activePage.toUpperCase()}</p><h2>{`${activePage} workspace`}</h2><div className="empty-feature"><Users size={26} /><span>No items to display yet.</span></div></>
+                      </div>
+                    )
+                    : <><p className="eyebrow">{activePage.toUpperCase()}</p><h2>{`${activePage} workspace`}</h2><div className="empty-feature"><Users size={26} /><span>No items to display yet.</span></div></>
             }
-          </section>
+        </section>
         )}
       </main>
 
-      {notification && (
-        <div className="timer-toast" role="status">
-          <Timer size={16} />
-          <span>{notification}</span>
-          <button onClick={() => setNotification('')} aria-label="Dismiss">×</button>
-        </div>
-      )}
-      {showManual && <ManualModal user={user} onClose={() => setShowManual(false)} onSave={saveSession} />}
-      {showCalendarEvent && (
-        <CalendarEventModal
-          user={user}
-          initialDate={calendarEventDate}
-          event={editingCalendarEvent}
-          onDelete={async () => {
-            if (!editingCalendarEvent) return
-            await fetch(`${API}/api/tasks/${editingCalendarEvent.id}`, { method: 'DELETE' })
-            setShowCalendarEvent(false)
-            setEditingCalendarEvent(null)
-            await refreshData()
-          }}
-          onClose={() => setShowCalendarEvent(false)}
-          onSave={async payload => {
-            const isEditing = Boolean(editingCalendarEvent)
-            const response = await fetch(
-              isEditing ? `${API}/api/tasks/${editingCalendarEvent.id}` : `${API}/api/tasks`,
-              {
+      {
+    notification && (
+      <div className="timer-toast" role="status">
+        <Timer size={16} />
+        <span>{notification}</span>
+        <button onClick={() => setNotification('')} aria-label="Dismiss">×</button>
+      </div>
+    )
+  }
+  { showManual && <ManualModal user={user} onClose={() => setShowManual(false)} onSave={saveSession} /> }
+  {
+    showCalendarEvent && (
+      <CalendarEventModal
+        user={user}
+        initialDate={calendarEventDate}
+        event={editingCalendarEvent}
+        onDelete={async () => {
+          if (!editingCalendarEvent) return
+          await fetch(`${API}/api/tasks/${editingCalendarEvent.id}`, { method: 'DELETE' })
+          setShowCalendarEvent(false)
+          setEditingCalendarEvent(null)
+          await refreshData()
+        }}
+        onClose={() => setShowCalendarEvent(false)}
+        onSave={async payload => {
+          const isEditing = Boolean(editingCalendarEvent)
+          const response = await fetch(
+            isEditing ? `${API}/api/tasks/${editingCalendarEvent.id}` : `${API}/api/tasks`,
+            {
               method: isEditing ? 'PUT' : 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(payload),
-              },
-            )
-            if (response.ok) {
-              setShowCalendarEvent(false)
-              setEditingCalendarEvent(null)
-              const eventDate = new Date(`${payload.date}T00:00:00`)
-              setCalendarMonth(new Date(eventDate.getFullYear(), eventDate.getMonth(), 1))
-              await refreshData()
-            }
-          }}
-        />
-      )}
-      {showSettings && (
-        <SettingsModal
-          user={user}
-          presets={pomodoros}
-          focusLength={focusLength}
-          breakLength={breakLength}
-          onClose={() => setShowSettings(false)}
-          onSave={(focus, rest) => { setFocusLength(focus); setBreakLength(rest); setSeconds(focus * 60); setMode('Focus'); setShowSettings(false) }}
-          onPresetsChange={refreshData}
-        />
-      )}
-    </div>
+            },
+          )
+          if (response.ok) {
+            setShowCalendarEvent(false)
+            setEditingCalendarEvent(null)
+            const eventDate = new Date(`${payload.date}T00:00:00`)
+            setCalendarMonth(new Date(eventDate.getFullYear(), eventDate.getMonth(), 1))
+            await refreshData()
+          }
+        }}
+      />
+    )
+  }
+  {
+    showSubjectModal && (
+      <SubjectModal
+        initialSubject={editingSubject}
+        onClose={() => {
+          setShowSubjectModal(false)
+          setEditingSubject(null)
+        }}
+        onSave={saveSubject}
+      />
+    )
+  }
+  {
+    showSettings && (
+      <SettingsModal
+        user={user}
+        presets={pomodoros}
+        subjects={subjects}
+        targetSubject={pomodoroSubjectTarget}
+        focusLength={focusLength}
+        breakLength={breakLength}
+        onClose={() => {
+          setShowSettings(false)
+          setPomodoroSubjectTarget('')
+        }}
+        onSave={(focus, rest) => {
+          setFocusLength(focus)
+          setBreakLength(rest)
+          setSeconds(focus * 60)
+          setMode('Focus')
+          setShowSettings(false)
+          setPomodoroSubjectTarget('')
+        }}
+        onPresetsChange={refreshData}
+      />
+    )
+  }
+    </div >
   )
 }
 
@@ -1373,9 +1698,9 @@ function ManualModal({ user, onClose, onSave }) {
   const [minutes, setMinutes] = useState(60)
   const [mode, setMode] = useState('Practice')
 
-  function save(event) {
+  async function save(event) {
     event.preventDefault()
-    onSave({
+    await onSave({
       user_id: user.id,
       subject,
       topic: topic || 'General study',
@@ -1394,7 +1719,7 @@ function ManualModal({ user, onClose, onSave }) {
         <form onSubmit={save}>
           <label>Subject<input value={subject} onChange={event => setSubject(event.target.value)} /></label>
           <label>Topic<input value={topic} onChange={event => setTopic(event.target.value)} placeholder="What did you work on?" /></label>
-          <div className="form-row"><label>Minutes<input type="number" min="1" value={minutes} onChange={event => setMinutes(event.target.value)} /></label><label>Work type<select value={mode} onChange={event => setMode(event.target.value)}>{['Practice','Revision','Lecture','Mock test','Deep work'].map(value => <option key={value}>{value}</option>)}</select></label></div>
+          <div className="form-row"><label>Minutes<input type="number" min="1" value={minutes} onChange={event => setMinutes(event.target.value)} /></label><label>Work type<select value={mode} onChange={event => setMode(event.target.value)}>{['Practice', 'Revision', 'Lecture', 'Mock test', 'Deep work'].map(value => <option key={value}>{value}</option>)}</select></label></div>
           <button className="primary-button" type="submit"><Plus size={16} /> Add work</button>
         </form>
       </div>
@@ -1402,14 +1727,66 @@ function ManualModal({ user, onClose, onSave }) {
   )
 }
 
-function SettingsModal({ user, presets, focusLength, breakLength, onSave, onClose, onPresetsChange }) {
+function SubjectModal({ initialSubject, onClose, onSave }) {
+  const [name, setName] = useState(initialSubject?.name || '')
+  const [description, setDescription] = useState(initialSubject?.description || '')
+
+  function handleSubmit(event) {
+    event.preventDefault()
+    if (!name.trim()) return
+    onSave({ name: name.trim(), description: description.trim() })
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onClose}>
+      <div className="modal small-modal" onMouseDown={event => event.stopPropagation()}>
+        <div className="modal-heading">
+          <div><p>SUBJECT</p><h2>{initialSubject ? 'Edit Subject' : 'New Subject'}</h2></div>
+          <button onClick={onClose}>×</button>
+        </div>
+        <form onSubmit={handleSubmit}>
+          <label>
+            Subject Name
+            <input
+              value={name}
+              onChange={event => setName(event.target.value)}
+              placeholder="e.g. Operating Systems, Mathematics..."
+              autoFocus
+              required
+            />
+          </label>
+          <label>
+            Description (Optional)
+            <textarea
+              className="modal-textarea"
+              value={description}
+              onChange={event => setDescription(event.target.value)}
+              placeholder="What does this subject cover?"
+              rows={3}
+            />
+          </label>
+          <div className="modal-actions-row">
+            <button type="button" className="secondary-button" onClick={onClose}>Cancel</button>
+            <button className="primary-button" type="submit"><Plus size={15} /> {initialSubject ? 'Save Changes' : 'Create Subject'}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+function SettingsModal({ user, presets, subjects = [], targetSubject = '', focusLength, breakLength, onSave, onClose, onPresetsChange }) {
   const [focus, setFocus] = useState(focusLength)
   const [rest, setRest] = useState(breakLength)
   const [name, setName] = useState('')
-  const [subject, setSubject] = useState('General')
+  const [subject, setSubject] = useState(targetSubject || 'General')
   const [topic, setTopic] = useState('')
   const [subTasks, setSubTasks] = useState([])
   const [subTaskDraft, setSubTaskDraft] = useState('')
+
+  useEffect(() => {
+    if (targetSubject) setSubject(targetSubject)
+  }, [targetSubject])
 
   async function createPreset(event) {
     event.preventDefault()
@@ -1457,7 +1834,19 @@ function SettingsModal({ user, presets, focusLength, breakLength, onSave, onClos
         <form className="preset-form" onSubmit={createPreset}>
           <label>Preset name<input value={name} onChange={event => setName(event.target.value)} placeholder="Deep study" /></label>
           <div className="form-row">
-            <label>Subject<input value={subject} onChange={event => setSubject(event.target.value)} /></label>
+            <label>
+              Subject
+              <input
+                list="preset-subject-list"
+                value={subject}
+                onChange={event => setSubject(event.target.value)}
+              />
+              <datalist id="preset-subject-list">
+                {subjects.map(sub => (
+                  <option key={sub.id || sub.name} value={sub.name} />
+                ))}
+              </datalist>
+            </label>
             <label>Topic<input value={topic} onChange={event => setTopic(event.target.value)} /></label>
           </div>
           <label>

@@ -15,8 +15,21 @@ from sqlalchemy import JSON, Column
 load_dotenv(dotenv_path=Path(__file__).with_name(".env"))
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./study_tracker.db")
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is required (Supabase PostgreSQL URI)")
+
+# Supabase URIs starting with postgres:// must be postgresql:// for SQLAlchemy
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300,
+    pool_size=10,
+    max_overflow=20,
+)
 
 
 def calculate_session_xp(seconds: int) -> int:
@@ -151,7 +164,13 @@ class PomodoroStateUpdate(BaseModel):
 app = FastAPI(title="Fivefold Study Tracker")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
+    allow_origin_regex=r"https?://.*",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -161,41 +180,6 @@ app.add_middleware(
 @app.on_event("startup")
 def startup():
     SQLModel.metadata.create_all(engine)
-    with engine.begin() as connection:
-        session_columns = connection.exec_driver_sql("PRAGMA table_info(studysession)").all()
-        session_column_names = {column[1] for column in session_columns}
-        if "xp_awarded" not in session_column_names:
-            connection.exec_driver_sql(
-                "ALTER TABLE studysession ADD COLUMN xp_awarded BOOLEAN NOT NULL DEFAULT 0"
-            )
-        columns = connection.exec_driver_sql("PRAGMA table_info(studysession)").all()
-        if "seconds" not in {column[1] for column in columns}:
-            connection.exec_driver_sql(
-                "ALTER TABLE studysession ADD COLUMN seconds INTEGER NOT NULL DEFAULT 0"
-            )
-        task_columns = connection.exec_driver_sql("PRAGMA table_info(task)").all()
-        task_column_names = {column[1] for column in task_columns}
-        if "end_date" not in task_column_names:
-            connection.exec_driver_sql(
-                "ALTER TABLE task ADD COLUMN end_date TEXT NOT NULL DEFAULT ''"
-            )
-            connection.exec_driver_sql(
-                "UPDATE task SET end_date = date WHERE end_date = ''"
-            )
-        if "start_time" not in task_column_names:
-            connection.exec_driver_sql(
-                "ALTER TABLE task ADD COLUMN start_time TEXT NOT NULL DEFAULT ''"
-            )
-        if "end_time" not in task_column_names:
-            connection.exec_driver_sql(
-                "ALTER TABLE task ADD COLUMN end_time TEXT NOT NULL DEFAULT ''"
-            )
-        preset_columns = connection.exec_driver_sql("PRAGMA table_info(pomodoropreset)").all()
-        preset_column_names = {column[1] for column in preset_columns}
-        if "sub_tasks" not in preset_column_names:
-            connection.exec_driver_sql(
-                "ALTER TABLE pomodoropreset ADD COLUMN sub_tasks JSON NOT NULL DEFAULT '[]'"
-            )
     with Session(engine) as db:
         users = db.exec(select(User)).all()
         for user in users:
