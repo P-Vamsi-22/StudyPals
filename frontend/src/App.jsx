@@ -7,7 +7,7 @@ import {
 import Syllabus from './Syllabus.jsx'
 import './App.css'
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const API = import.meta.env.VITE_API_URL || 'https://studypals-tx4y.onrender.com'
 
 function localDateKey(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
@@ -19,6 +19,7 @@ function GoogleLogin({ onLogin }) {
   )
   const [googleReady, setGoogleReady] = useState(false)
   const [error, setError] = useState('')
+  const [isSigningIn, setIsSigningIn] = useState(false)
 
   useEffect(() => {
     if (googleClientId) return
@@ -63,6 +64,7 @@ function GoogleLogin({ onLogin }) {
 
   async function handleCredential(response) {
     setError('')
+    setIsSigningIn(true)
     try {
       const result = await fetch(`${API}/api/auth/google`, {
         method: 'POST',
@@ -78,6 +80,8 @@ function GoogleLogin({ onLogin }) {
       onLogin(user)
     } catch (authError) {
       setError(authError.message)
+    } finally {
+      setIsSigningIn(false)
     }
   }
 
@@ -103,6 +107,7 @@ function GoogleLogin({ onLogin }) {
               Loading Google sign-in…
             </button>
           }
+          {isSigningIn && <p className="oauth-note" role="status">Signing you in…</p>}
           {!googleClientId && !error && <p className="oauth-note">Loading OAuth configuration…</p>}
           {googleReady && <p className="oauth-note">Google sign-in is ready.</p>}
           {error && <p className="oauth-error">{error}</p>}

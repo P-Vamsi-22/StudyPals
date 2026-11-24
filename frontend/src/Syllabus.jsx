@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { SYLLABUS } from './syllabusData.js'
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
+const API = import.meta.env.VITE_API_URL || 'https://studypals-tx4y.onrender.com'
 
 const parsedSyllabus = SYLLABUS.map(([name, meta, compact]) => ({
   name,
