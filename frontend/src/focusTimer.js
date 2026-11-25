@@ -77,7 +77,7 @@ function showDesktopNotification(message, { sticky = false } = {}) {
   // No need for a system pop-up if you're looking at the app right now.
   if (document.visibilityState === 'visible' && document.hasFocus()) return
   try {
-    const notification = new Notification('BuddyPals', {
+    const notification = new Notification('StudyPals', {
       body: message,
       tag: 'studypals-timer',
       renotify: true,
@@ -396,7 +396,7 @@ export function useFocusTimer({ api, user, clockSession, clockIn, onSessionsChan
       return
     }
     const left = Math.ceil((run.pausedRemainingMs ?? Math.max(0, run.endsAt - now)) / 1000)
-    document.title = `${formatClock(left)} ${run.mode === 'Focus' ? 'Focus' : 'Break'} · BuddyPals`
+    document.title = `${formatClock(left)} ${run.mode === 'Focus' ? 'Focus' : 'Break'} · StudyPals`
   }, [run, now])
 
   async function start() {

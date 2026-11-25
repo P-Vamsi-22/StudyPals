@@ -271,7 +271,7 @@ class ReactionToggle(BaseModel):
     emoji: str
 
 
-app = FastAPI(title="BuddyPals")
+app = FastAPI(title="StudyPals")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

@@ -13,7 +13,7 @@ export default class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, info) {
-    console.error('BuddyPals crashed', error, info?.componentStack)
+    console.error('StudyPals crashed', error, info?.componentStack)
   }
 
   render() {

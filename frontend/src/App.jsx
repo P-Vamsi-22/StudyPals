@@ -128,6 +128,11 @@ function mergeSessions(...lists) {
   return [...byId.values()]
 }
 
+// A task or calendar event covers every day from its date to its end_date.
+function isTaskOnDay(task, dayKey) {
+  return task.date <= dayKey && (task.end_date || task.date) >= dayKey
+}
+
 // Daily reports use a "study day" that ends at 4 AM, so late-night study (and a
 // report written after midnight) counts for the day you started, not the next one.
 const STUDY_DAY_START_HOUR = 4
@@ -249,7 +254,7 @@ function GoogleLogin({ onLogin }) {
         </div>
       </section>
       <section className="login-panel">
-        <div className="brand"><div className="brand-mark"><Zap size={18} fill="currentColor" /></div>BUDDYPALS</div>
+        <div className="brand"><div className="brand-mark"><Zap size={18} fill="currentColor" /></div>STUDYPALS</div>
         <div className="login-card">
           <p className="eyebrow">WELCOME BACK</p>
           <h1>Ready to put in<br />the hours?</h1>
@@ -507,6 +512,13 @@ function App() {
     return () => window.clearInterval(timer)
   }, [sessions, user])
 
+  // Overview checklist: your own tasks for today, plus unfinished ones from earlier
+  // days (carried over so they don't get lost).
+  const myChecklist = useMemo(() => checklistTasks.filter(task =>
+    task.user_id === user?.id &&
+    (isTaskOnDay(task, todayKey) || (!task.done && (task.end_date || task.date) < todayKey)),
+  ), [checklistTasks, user?.id, todayKey])
+
   const mySessions = useMemo(
     () => (user ? sessions.filter(item => item.user_id === user.id) : []),
     [sessions, user?.id],
@@ -738,7 +750,7 @@ function App() {
     window.setTimeout(() => setNotification(''), 8000)
     if ('Notification' in window && Notification.permission === 'granted') {
       try {
-        new Notification('BuddyPals', { body: message })
+        new Notification('StudyPals', { body: message })
       } catch {
         // some browsers only allow notifications from a service worker
       }
@@ -1279,13 +1291,13 @@ function App() {
 
 
               <section className="content-card checklist-card">
-                <div className="card-heading"><div><p>CHECKLIST</p><h2>Today’s tasks</h2></div><span>{checklistTasks.filter(task => task.done).length}/{checklistTasks.length}</span></div>
+                <div className="card-heading"><div><p>CHECKLIST</p><h2>Today’s tasks</h2></div><span>{myChecklist.filter(task => task.done).length}/{myChecklist.length}</span></div>
                 <form className="task-form" onSubmit={addChecklist}>
                   <input value={taskTitle} onChange={event => setTaskTitle(event.target.value)} placeholder="Add a task" />
                   <button><Plus size={15} /></button>
                 </form>
                 <div className="task-list">
-                  {checklistTasks.map(task => (
+                  {myChecklist.map(task => (
                     <div key={task.id} className={task.done ? 'task done' : 'task'}>
                       <button
                         className="task-toggle"
@@ -1300,6 +1312,9 @@ function App() {
                         }}
                       >
                         <span>{task.done && <Check size={12} />}</span><strong>{task.title}</strong>
+                        {(task.end_date || task.date) < todayKey && (
+                          <small className="task-carried">from {new Date(`${task.date}T00:00`).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</small>
+                        )}
                       </button>
                       <button
                         className="task-delete"
@@ -1319,7 +1334,7 @@ function App() {
                       </button>
                     </div>
                   ))}
-                  {!checklistTasks.length && <p className="empty-state">No tasks planned.</p>}
+                  {!myChecklist.length && <p className="empty-state">No tasks planned.</p>}
                 </div>
               </section>
 
@@ -1749,13 +1764,30 @@ function App() {
 
                             <section className="member-panel">
                               <div className="member-panel-heading"><p className="eyebrow">CHECKLIST</p><h3>Today’s tasks</h3></div>
-                              {tasks.filter(task => task.user_id === selectedMember.id).slice(0, 8).map(task => (
-                                <div className={task.done ? 'member-task done' : 'member-task'} key={task.id}>
-                                  <span>{task.done ? '✓' : ''}</span>
-                                  <strong>{task.title}</strong>
-                                </div>
-                              ))}
-                              {!tasks.some(task => task.user_id === selectedMember.id) && <p className="empty-state">No tasks added.</p>}
+                              {(() => {
+                                // Only this member's checklist for today; today's calendar events are listed
+                                // underneath with their time so they aren't mistaken for tasks.
+                                const todaysTasks = checklistTasks.filter(task => task.user_id === selectedMember.id && isTaskOnDay(task, todayKey))
+                                const todaysEvents = calendarEvents.filter(task => task.user_id === selectedMember.id && isTaskOnDay(task, todayKey))
+                                if (!todaysTasks.length && !todaysEvents.length) return <p className="empty-state">No tasks for today.</p>
+                                return (
+                                  <>
+                                    {todaysTasks.map(task => (
+                                      <div className={task.done ? 'member-task done' : 'member-task'} key={task.id}>
+                                        <span>{task.done ? '✓' : ''}</span>
+                                        <strong>{task.title}</strong>
+                                      </div>
+                                    ))}
+                                    {todaysEvents.map(event => (
+                                      <div className="member-task member-event" key={event.id}>
+                                        <span>•</span>
+                                        <strong>{event.title}</strong>
+                                        <small>{event.start_time === 'All day' ? 'All day' : [event.start_time, event.end_time].filter(Boolean).join('–') || 'Event'}</small>
+                                      </div>
+                                    ))}
+                                  </>
+                                )
+                              })()}
                             </section>
 
                             <section className="member-panel">

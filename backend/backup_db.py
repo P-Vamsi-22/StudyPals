@@ -1,4 +1,4 @@
-"""Back up every table of the BuddyPals database to JSON files.
+"""Back up every table of the StudyPals database to JSON files.
 
 Run it from the backend folder with the venv active:
 
@@ -46,6 +46,6 @@ with engine.connect() as connection:
         print(summary[-1])
 
 (out_dir / "summary.txt").write_text(
-    f"BuddyPals backup taken {stamp}\n" + "\n".join(summary) + "\n", encoding="utf-8"
+    f"StudyPals backup taken {stamp}\n" + "\n".join(summary) + "\n", encoding="utf-8"
 )
 print(f"\nBackup saved to: {out_dir}")

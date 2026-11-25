@@ -1,4 +1,4 @@
-# BuddyPals
+# StudyPals
 
 A shared GATE study tracker for a five-person study group.
 
