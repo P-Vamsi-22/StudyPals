@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { SYLLABUS } from './syllabusData.js'
+import { useConfirm } from './ConfirmDialog.jsx'
 
 const API = import.meta.env.VITE_API_URL || 'https://studypals-tx4y.onrender.com'
 
@@ -19,6 +20,7 @@ const parsedSyllabus = SYLLABUS.map(([name, meta, compact]) => ({
 
 export default function Syllabus({ userId }) {
   const [ticks, setTicks] = useState(() => new Set())
+  const [confirm, confirmDialog] = useConfirm()
   const [filter, setFilter] = useState('All')
   const [openSubjects, setOpenSubjects] = useState(() => new Set())
 
@@ -87,11 +89,17 @@ export default function Syllabus({ userId }) {
     }
 
     if (event.target.closest('[data-reset]')) {
-      if (window.confirm('Clear every ticked syllabus topic?')) {
+      confirm({
+        title: 'Clear all ticks?',
+        message: 'Every ticked syllabus topic will be unticked. This can’t be undone.',
+        confirmLabel: 'Clear ticks',
+        danger: true,
+      }).then(ok => {
+        if (!ok) return
         const next = new Set()
         setTicks(next)
         saveTicks(next)
-      }
+      })
       return
     }
 
@@ -213,5 +221,10 @@ export default function Syllabus({ userId }) {
     )
   }
 
-  return render()
+  return (
+    <>
+      {render()}
+      {confirmDialog}
+    </>
+  )
 }

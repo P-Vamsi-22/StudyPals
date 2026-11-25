@@ -1,16 +1,169 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarDays, Check, ChevronLeft, ChevronRight, Clock3, Flame,
-  LayoutDashboard, ListChecks, LogOut, Play, Plus, Settings, ArrowLeft,
-  Square, Timer, Trophy, Users, Zap, BookOpen,
+  LayoutDashboard, ListChecks, LogOut, Plus, Settings, ArrowLeft,
+  Timer, Trophy, Users, Zap, BookOpen, RefreshCw, MessageCircle, BellRing, ClipboardList, ChevronDown,
 } from 'lucide-react'
 import Syllabus from './Syllabus.jsx'
+import { useFocusTimer } from './focusTimer.js'
+import { AlertStatus, GoalPrompt, TimerControls, TimerFace, TimerSetup } from './FocusTimer.jsx'
+import { useConfirm } from './ConfirmDialog.jsx'
+import { useGroupChat } from './groupChat.js'
+import { ChatPanel, ReportBody, reportDateLabel } from './ChatWidget.jsx'
+import { DailyReportModal } from './DailyReportModal.jsx'
 import './App.css'
 
 const API = import.meta.env.VITE_API_URL || 'https://studypals-tx4y.onrender.com'
 
 function localDateKey(date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+// Old sessions were saved by a UTC server without a zone marker, so a bare time is UTC.
+function parseTime(value) {
+  if (!value) return null
+  return new Date(/([zZ]|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`)
+}
+
+function sessionSeconds(item) {
+  return item.seconds || (item.minutes || 0) * 60
+}
+
+// Seconds of a session that fall between two moments (a running session counts up to now).
+function secondsBetween(item, from, to) {
+  const start = parseTime(item.started_at)
+  if (!start) return 0
+  const end = item.ended_at ? parseTime(item.ended_at) : new Date()
+  const overlap = Math.min(end.getTime(), to.getTime()) - Math.max(start.getTime(), from.getTime())
+  return Math.max(0, Math.floor(overlap / 1000))
+}
+
+// Worked vs focused time. Every moment is counted once: if sessions overlap, the
+// moment goes to the most specific one (Pomodoro > manual entry > clock-in).
+// Worked = all of it; focused = the Pomodoro part.
+function workKind(item) {
+  if (item.mode === 'Pomodoro') return 'pomodoro'
+  if (item.mode === 'Clock in') return 'clock'
+  return 'other'
+}
+
+const KIND_PRIORITY = { pomodoro: 3, other: 2, clock: 1 }
+
+function workSegments(items, from, to) {
+  const spans = []
+  items.forEach(item => {
+    const start = parseTime(item.started_at)
+    if (!start) return
+    const end = item.ended_at ? parseTime(item.ended_at) : new Date()
+    const a = Math.max(start.getTime(), from.getTime())
+    const b = Math.min(end.getTime(), to.getTime())
+    if (b > a) spans.push({ a, b, item, kind: workKind(item), order: spans.length })
+  })
+  // Sweep through start/end points in time order, keeping the sessions active at
+  // each moment; each stretch goes to the most specific active session.
+  const events = []
+  spans.forEach(span => {
+    events.push({ at: span.a, span, starts: true })
+    events.push({ at: span.b, span, starts: false })
+  })
+  events.sort((x, y) => x.at - y.at)
+  const active = new Set()
+  const segments = []
+  let index = 0
+  while (index < events.length) {
+    const at = events[index].at
+    while (index < events.length && events[index].at === at) {
+      const event = events[index]
+      if (event.starts) active.add(event.span)
+      else active.delete(event.span)
+      index += 1
+    }
+    if (index >= events.length || !active.size) continue
+    const next = events[index].at
+    let best = null
+    active.forEach(span => {
+      if (!best || KIND_PRIORITY[span.kind] > KIND_PRIORITY[best.kind] ||
+        (KIND_PRIORITY[span.kind] === KIND_PRIORITY[best.kind] && span.order < best.order)) best = span
+    })
+    segments.push({ start: at, end: next, seconds: (next - at) / 1000, item: best.item, kind: best.kind })
+  }
+  return segments
+}
+
+function workSummary(items, from, to) {
+  const segments = workSegments(items, from, to)
+  const worked = segments.reduce((total, segment) => total + segment.seconds, 0)
+  const focused = segments
+    .filter(segment => segment.kind === 'pomodoro')
+    .reduce((total, segment) => total + segment.seconds, 0)
+  return { worked: Math.floor(worked), focused: Math.floor(focused), segments }
+}
+
+function overlapSeconds(segment, from, to) {
+  return Math.max(0, (Math.min(segment.end, to.getTime()) - Math.max(segment.start, from.getTime())) / 1000)
+}
+
+function dayBounds(dayKey) {
+  const [year, month, day] = dayKey.split('-').map(Number)
+  return [new Date(year, month - 1, day), new Date(year, month - 1, day + 1)]
+}
+
+// Normal loads fetch only recent sessions (fast and small however long the group
+// uses the app). Older history is fetched only when a screen needs it.
+const RECENT_DAYS = 90
+
+function recentSinceKey() {
+  // One extra day of slack for time zones.
+  return new Date(Date.now() - (RECENT_DAYS + 1) * 86400000).toISOString().slice(0, 10)
+}
+
+function recentCutoffDayKey() {
+  return localDateKey(new Date(Date.now() - RECENT_DAYS * 86400000))
+}
+
+// Combine session lists by id; later lists win (they hold the fresher copy).
+function mergeSessions(...lists) {
+  const byId = new Map()
+  lists.forEach(list => (list || []).forEach(item => byId.set(item.id, item)))
+  return [...byId.values()]
+}
+
+// Daily reports use a "study day" that ends at 4 AM, so late-night study (and a
+// report written after midnight) counts for the day you started, not the next one.
+const STUDY_DAY_START_HOUR = 4
+
+function studyDayKey(date = new Date()) {
+  return localDateKey(new Date(date.getTime() - STUDY_DAY_START_HOUR * 60 * 60 * 1000))
+}
+
+function studyDayBounds(dayKey) {
+  const [start, end] = dayBounds(dayKey)
+  start.setHours(STUDY_DAY_START_HOUR)
+  end.setHours(STUDY_DAY_START_HOUR)
+  return [start, end]
+}
+
+function isReportTime(date = new Date()) {
+  // Evening reminder window: 8 PM until the study day ends at 4 AM.
+  return date.getHours() >= 20 || date.getHours() < STUDY_DAY_START_HOUR
+}
+
+function secondsOnDay(item, dayKey) {
+  const [from, to] = dayBounds(dayKey)
+  return secondsBetween(item, from, to)
+}
+
+// The open page lives in the address (#group, #group/3, #timer …) so a refresh
+// reopens the same page and the browser's back button works.
+const PAGES = ['Overview', 'Timer', 'Calendar', 'Syllabus', 'Group']
+
+function readPageFromHash() {
+  const [page = '', member = ''] = window.location.hash.replace(/^#\/?/, '').split('/')
+  const match = PAGES.find(name => name.toLowerCase() === page.toLowerCase())
+  return {
+    page: match || 'Overview',
+    memberId: match === 'Group' && Number(member) ? Number(member) : null,
+  }
 }
 
 function GoogleLogin({ onLogin }) {
@@ -96,7 +249,7 @@ function GoogleLogin({ onLogin }) {
         </div>
       </section>
       <section className="login-panel">
-        <div className="brand"><div className="brand-mark"><Zap size={18} fill="currentColor" /></div>FIVEFOLD</div>
+        <div className="brand"><div className="brand-mark"><Zap size={18} fill="currentColor" /></div>BUDDYPALS</div>
         <div className="login-card">
           <p className="eyebrow">WELCOME BACK</p>
           <h1>Ready to put in<br />the hours?</h1>
@@ -129,20 +282,16 @@ function App() {
   })
   const [users, setUsers] = useState([])
   const [sessions, setSessions] = useState([])
+  const [liveTick, setLiveTick] = useState(0)
+  const [liveRefreshing, setLiveRefreshing] = useState(false)
+  const [liveUpdatedAt, setLiveUpdatedAt] = useState(null)
   const [tasks, setTasks] = useState([])
   const checklistTasks = useMemo(() => tasks.filter(task => !task.start_time && !task.end_time), [tasks])
   const calendarEvents = useMemo(() => tasks.filter(task => Boolean(task.start_time || task.end_time)), [tasks])
-  const [activePage, setActivePage] = useState('Overview')
-  const [isRunning, setIsRunning] = useState(false)
-  const [seconds, setSeconds] = useState(25 * 60)
+  const [activePage, setActivePage] = useState(() => readPageFromHash().page)
   const [clockSeconds, setClockSeconds] = useState(0)
   const [clockSession, setClockSession] = useState(null)
   const [notification, setNotification] = useState('')
-  const [focusLength, setFocusLength] = useState(25)
-  const [breakLength, setBreakLength] = useState(5)
-  const [mode, setMode] = useState('Focus')
-  const [showManual, setShowManual] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
   const [taskTitle, setTaskTitle] = useState('')
   const [calendarMonth, setCalendarMonth] = useState(
     new Date(new Date().getFullYear(), new Date().getMonth(), 1),
@@ -152,31 +301,64 @@ function App() {
   const [subjects, setSubjects] = useState([])
   const [showSubjectModal, setShowSubjectModal] = useState(false)
   const [editingSubject, setEditingSubject] = useState(null)
-  const [pomodoroSubjectTarget, setPomodoroSubjectTarget] = useState('')
   const [dashboardSubject, setDashboardSubject] = useState('ALL')
-  const [selectedPomodoro, setSelectedPomodoro] = useState(null)
-  const [presetName, setPresetName] = useState('')
-  const [presetSubject, setPresetSubject] = useState('General')
-  const [presetTopic, setPresetTopic] = useState('')
-  const [presetFocus, setPresetFocus] = useState(25)
-  const [presetBreak, setPresetBreak] = useState(5)
-  const [editingPomodoro, setEditingPomodoro] = useState(null)
-  const [selectedMemberId, setSelectedMemberId] = useState(null)
+  const [selectedMemberId, setSelectedMemberId] = useState(() => readPageFromHash().memberId)
   const [memberPeriod, setMemberPeriod] = useState('Today')
   const [memberDate, setMemberDate] = useState(todayKey)
   const [showCalendarEvent, setShowCalendarEvent] = useState(false)
   const [calendarEventDate, setCalendarEventDate] = useState(todayKey)
   const [editingCalendarEvent, setEditingCalendarEvent] = useState(null)
+  const [confirm, confirmDialog] = useConfirm()
+  const [reportOpen, setReportOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(false)
+  // Work schedule on the Overview: 0 = the 7 days ending today, -1 = the 7 days before that, …
+  const [weekOffset, setWeekOffset] = useState(0)
+  const [myReports, setMyReports] = useState([])
+  const [memberReports, setMemberReports] = useState([])
+  const [ownHistory, setOwnHistory] = useState([])
+  const [memberHistory, setMemberHistory] = useState({})
+  const [workedTotals, setWorkedTotals] = useState({})
+  const [reportsExpanded, setReportsExpanded] = useState(false)
+  const chat = useGroupChat({ api: API, user, open: chatOpen })
+  // After 8 PM, remind you if today's daily report isn't posted yet.
+  const reportDayKey = studyDayKey(today)
+  const reportPostedToday = chat.messages.some(message =>
+    message.user_id === user?.id && message.kind === 'report' && !message.deleted && message.report?.date === reportDayKey,
+  )
+  const reportReminder = Boolean(user) && chat.loaded && !reportPostedToday && isReportTime(today)
+
+  // Sessions: the first load fetches the recent window (90 days); later refreshes
+  // fetch only what changed in the last 2 days and merge it in, so a refresh stays
+  // tiny however big the group's history gets.
+  const sessionsLoadedRef = useRef(false)
+  async function loadSessions() {
+    const full = !sessionsLoadedRef.current
+    const since = full ? recentSinceKey() : new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10)
+    const response = await fetch(`${API}/api/sessions?since=${since}`)
+    if (!response.ok) return false
+    const rows = await response.json()
+    if (full) {
+      setSessions(rows)
+      sessionsLoadedRef.current = true
+    } else {
+      setSessions(current => mergeSessions(current, rows))
+    }
+    return true
+  }
 
   async function refreshData() {
     try {
-      const [usersRes, sessionsRes, tasksRes, pomodorosRes, subjectsRes] = await Promise.allSettled([
+      const [usersRes, , tasksRes, pomodorosRes, subjectsRes, totalsRes] = await Promise.allSettled([
         fetch(`${API}/api/users`),
-        fetch(`${API}/api/sessions`),
+        loadSessions(),
         fetch(`${API}/api/tasks`),
         fetch(`${API}/api/pomodoros`),
         fetch(`${API}/api/subjects`),
+        fetch(`${API}/api/stats/worked`),
       ])
+      if (totalsRes.status === 'fulfilled' && totalsRes.value.ok) {
+        setWorkedTotals(await totalsRes.value.json())
+      }
       if (usersRes.status === 'fulfilled' && usersRes.value.ok) {
         const liveUsers = await usersRes.value.json()
         setUsers(liveUsers)
@@ -185,16 +367,12 @@ function App() {
           return liveUsers.find(member => member.id === current.id) || current
         })
       }
-      if (sessionsRes.status === 'fulfilled' && sessionsRes.value.ok) {
-        setSessions(await sessionsRes.value.json())
-      }
       if (tasksRes.status === 'fulfilled' && tasksRes.value.ok) {
         setTasks(await tasksRes.value.json())
       }
       if (pomodorosRes.status === 'fulfilled' && pomodorosRes.value.ok) {
         const presets = await pomodorosRes.value.json()
         setPomodoros(presets)
-        setSelectedPomodoro(current => current || presets[0] || null)
       }
       if (subjectsRes.status === 'fulfilled' && subjectsRes.value.ok) {
         setSubjects(await subjectsRes.value.json())
@@ -225,8 +403,14 @@ function App() {
     }
   }
 
-  async function deleteSubject(subjectId) {
-    if (!window.confirm('Delete this subject?')) return
+  async function deleteSubject(subjectId, subjectName = 'this subject') {
+    const ok = await confirm({
+      title: `Delete ${subjectName}?`,
+      message: 'It will be removed from your subject list. Your past Pomodoros and worked time stay in your history.',
+      confirmLabel: 'Delete subject',
+      danger: true,
+    })
+    if (!ok) return
     const res = await fetch(`${API}/api/subjects/${subjectId}`, { method: 'DELETE' })
     if (res.ok) await refreshData()
   }
@@ -234,6 +418,62 @@ function App() {
   useEffect(() => {
     refreshData().catch(() => { })
   }, [user?.id])
+
+  useEffect(() => {
+    const hash = `#${activePage.toLowerCase()}${activePage === 'Group' && selectedMemberId ? `/${selectedMemberId}` : ''}`
+    if (window.location.hash === hash) return
+    if (window.location.hash) window.history.pushState(null, '', hash)
+    else window.history.replaceState(null, '', hash)
+  }, [activePage, selectedMemberId])
+
+  useEffect(() => {
+    const onBackForward = () => {
+      const { page, memberId } = readPageFromHash()
+      setActivePage(page)
+      setSelectedMemberId(memberId)
+    }
+    window.addEventListener('popstate', onBackForward)
+    return () => window.removeEventListener('popstate', onBackForward)
+  }, [])
+
+  // Fetch the latest members and sessions on demand (refresh button on Tracked time),
+  // so you can see someone's time while they're still clocked in.
+  async function refreshLive() {
+    setLiveRefreshing(true)
+    try {
+      const [usersRes, sessionsOk, totalsRes] = await Promise.all([
+        fetch(`${API}/api/users`),
+        loadSessions(),
+        fetch(`${API}/api/stats/worked`),
+      ])
+      if (usersRes.ok) setUsers(await usersRes.json())
+      if (totalsRes.ok) setWorkedTotals(await totalsRes.json())
+      if (usersRes.ok && sessionsOk) setLiveUpdatedAt(new Date())
+    } catch (error) {
+      console.error('Live refresh failed', error)
+    } finally {
+      setLiveRefreshing(false)
+    }
+  }
+
+  // Also fetch when you come back to the tab, and redraw running sessions every
+  // minute (no server call) so a clocked-in member's time keeps growing on screen.
+  useEffect(() => {
+    if (!user) return
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshLive()
+    }
+    const tick = window.setInterval(() => setLiveTick(value => value + 1), 60 * 1000)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearInterval(tick)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [user?.id])
+
+  function activeClockSession(memberId) {
+    return sessions.find(item => item.user_id === memberId && item.ended_at == null) || null
+  }
 
   useEffect(() => {
     if (activePage !== 'Calendar') return
@@ -244,132 +484,159 @@ function App() {
   }, [activePage])
 
   useEffect(() => {
-    if (!user?.id) return
-    fetch(`${API}/api/pomodoro-state/${user.id}`)
-      .then(response => response.ok ? response.json() : null)
-      .then(state => {
-        if (!state) return
-        setMode(state.mode || 'Focus')
-        setSeconds(state.remaining_seconds || state.duration_seconds || (25 * 60))
-        if (state.mode === 'Focus') setFocusLength(Math.max(1, Math.round(state.duration_seconds / 60)))
-        else setBreakLength(Math.max(1, Math.round(state.duration_seconds / 60)))
-        setIsRunning(Boolean(state.running))
-        if (state.preset_id) {
-          setSelectedPomodoro(current => {
-            if (Array.isArray(pomodoros)) {
-              return pomodoros.find(item => item.id === state.preset_id) || current
-            }
-            return current
-          })
-        }
-      })
-      .catch(() => { })
-  }, [user?.id, pomodoros])
-
-  useEffect(() => {
     if (!user) return
     const active = sessions.find(item => item.user_id === user.id && item.ended_at == null)
-    const completedClockSeconds = sessions
-      .filter(item =>
-        item.user_id === user.id &&
-        item.mode === 'Clock in' &&
-        item.ended_at &&
-        localDateKey(new Date(item.started_at)) === todayKey
-      )
-      .reduce((total, item) => total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
-    setClockSeconds(completedClockSeconds)
     if (active) {
       if (clockSession?.id !== active.id) {
         setClockSession(active)
       }
-      const activeStarted = new Date(active.started_at)
-      setClockElapsedSeconds(
-        localDateKey(activeStarted) === todayKey
-          ? Math.max(0, Math.floor((Date.now() - activeStarted.getTime()) / 1000))
-          : 0,
-      )
     } else if (clockSession) {
       setClockSession(null)
-      setClockElapsedSeconds(0)
     }
+    // Recomputed every second from the saved times, so it rolls over to 0 at local
+    // midnight and stays right after a refresh.
+    const update = () => {
+      const dayKey = localDateKey(new Date())
+      setClockSeconds(sessions
+        .filter(item => item.user_id === user.id && item.mode === 'Clock in' && item.ended_at)
+        .reduce((total, item) => total + secondsOnDay(item, dayKey), 0))
+      setClockElapsedSeconds(active ? secondsOnDay(active, dayKey) : 0)
+    }
+    update()
+    const timer = window.setInterval(update, 1000)
+    return () => window.clearInterval(timer)
   }, [sessions, user])
 
-  useEffect(() => {
-    if (!clockSession) return
-    const timer = window.setInterval(() => {
-      setClockElapsedSeconds(value => value + 1)
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [clockSession])
+  const mySessions = useMemo(
+    () => (user ? sessions.filter(item => item.user_id === user.id) : []),
+    [sessions, user?.id],
+  )
+  const todayMinutes = workSummary(mySessions, ...dayBounds(todayKey)).worked / 60
 
+  // Your own full history, fetched once when the app opens, for all-time totals.
   useEffect(() => {
-    let clockDateKey = todayKey
-    const timer = window.setInterval(() => {
-      const now = new Date()
-      const localKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
-      if (localKey !== clockDateKey) {
-        clockDateKey = localKey
-        setClockSeconds(0)
-        setClockElapsedSeconds(0)
-      }
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [])
-
-  useEffect(() => {
-    if (!isRunning) return
-    const timer = window.setInterval(() => {
-      setSeconds(value => {
-        if (value <= 1) {
-          setIsRunning(false)
-          const nextMode = mode === 'Focus' ? 'Break' : 'Focus'
-          const message = mode === 'Focus'
-            ? 'Focus session complete. Time for a break.'
-            : 'Break complete. Ready for another focus session.'
-          if (mode === 'Focus' && user) {
-            saveSession({
-              user_id: user.id,
-              subject: selectedPomodoro?.subject || 'General',
-              topic: selectedPomodoro?.topic || selectedPomodoro?.name || 'Pomodoro focus',
-              mode: 'Pomodoro',
-              minutes: selectedPomodoro?.focus_minutes || focusLength,
-              started_at: new Date(Date.now() - (selectedPomodoro?.focus_minutes || focusLength) * 60000).toISOString(),
-              ended_at: new Date().toISOString(),
-            })
-          }
-          setNotification(message)
-          window.setTimeout(() => setNotification(''), 5000)
-          savePomodoroState(false, (nextMode === 'Focus' ? focusLength : breakLength) * 60, false)
-          if ('Notification' in window && Notification.permission === 'granted') {
-            new Notification('FIVEFOLD', { body: message })
-          }
-          setMode(nextMode)
-          return (nextMode === 'Focus' ? focusLength : breakLength) * 60
-        }
-        return value - 1
+    if (!user?.id) return
+    let cancelled = false
+    fetch(`${API}/api/sessions?user_id=${user.id}`)
+      .then(response => (response.ok ? response.json() : []))
+      .then(rows => {
+        if (!cancelled) setOwnHistory(rows)
       })
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [isRunning, mode, breakLength, focusLength])
+      .catch(() => { })
+    return () => {
+      cancelled = true
+    }
+  }, [user?.id])
+  const myAllSessions = useMemo(() => mergeSessions(ownHistory, mySessions), [ownHistory, mySessions])
 
-  const mySessions = user ? sessions.filter(item => item.user_id === user.id) : []
-  const todayMinutes = mySessions
-    .filter(item => item.started_at && localDateKey(new Date(item.started_at)) === todayKey)
-    .reduce((total, item) => total + (item.minutes || 0), 0)
+  const focusTimer = useFocusTimer({
+    api: API,
+    user,
+    clockSession,
+    clockIn,
+    onSessionsChanged: () => refreshData(),
+    notify: message => {
+      setNotification(message)
+      window.setTimeout(() => setNotification(''), 6000)
+    },
+  })
+
+  // Focus (Pomodoro) time per subject and topic, for the Timer page.
+  const focusBySubject = useMemo(() => {
+    const [dayStart, dayEnd] = dayBounds(todayKey)
+    const weekStart = new Date(dayStart)
+    weekStart.setDate(weekStart.getDate() - 6)
+    const result = {}
+    myAllSessions.forEach(item => {
+      if (item.mode !== 'Pomodoro') return
+      const subject = (item.subject || 'General').trim()
+      const key = subject.toLowerCase()
+      if (!result[key]) result[key] = { today: 0, week: 0, count: 0, topics: {} }
+      const entry = result[key]
+      const seconds = sessionSeconds(item)
+      const start = parseTime(item.started_at)
+      entry.count += 1
+      entry.today += secondsBetween(item, dayStart, dayEnd)
+      entry.week += secondsBetween(item, weekStart, dayEnd)
+      const topic = (item.topic || '').trim()
+      if (topic && !['focus', 'pomodoro focus'].includes(topic.toLowerCase())) {
+        const topicKey = topic.toLowerCase()
+        if (!entry.topics[topicKey]) entry.topics[topicKey] = { name: topic, seconds: 0, count: 0, last: 0 }
+        entry.topics[topicKey].seconds += seconds
+        entry.topics[topicKey].count += 1
+        entry.topics[topicKey].last = Math.max(entry.topics[topicKey].last, start ? start.getTime() : 0)
+      }
+    })
+    return result
+  }, [myAllSessions, todayKey])
+
+  // Today's numbers for the daily report, from your sessions and checklist.
+  function buildDailyReport(dateKey) {
+    const [from, to] = studyDayBounds(dateKey)
+    const summary = workSummary(mySessions, from, to)
+    const pomodoroSessions = mySessions.filter(item => item.mode === 'Pomodoro' && secondsBetween(item, from, to) > 0)
+    const topicMap = {}
+    pomodoroSessions.forEach(item => {
+      const topic = (item.topic || '').trim()
+      const name = topic && !['focus', 'pomodoro focus'].includes(topic.toLowerCase()) ? topic : (item.subject || 'General')
+      const key = name.toLowerCase()
+      if (!topicMap[key]) topicMap[key] = { name, subject: item.subject || 'General', seconds: 0 }
+      topicMap[key].seconds += secondsBetween(item, from, to)
+    })
+    const goals = {}
+    pomodoroSessions.filter(item => item.goal).forEach(item => {
+      const key = item.goal.trim().toLowerCase()
+      goals[key] = Boolean(goals[key] || item.goal_done)
+    })
+    const dayTasks = checklistTasks.filter(task =>
+      task.user_id === user?.id && task.date <= dateKey && (task.end_date || task.date) >= dateKey,
+    )
+    return {
+      worked: summary.worked,
+      focused: summary.focused,
+      pomodoros: pomodoroSessions.length,
+      topics: Object.values(topicMap)
+        .map(topic => ({ ...topic, seconds: Math.round(topic.seconds) }))
+        .sort((a, b) => b.seconds - a.seconds)
+        .slice(0, 5),
+      goals: { done: Object.values(goals).filter(Boolean).length, total: Object.keys(goals).length },
+      tasks: { done: dayTasks.filter(task => task.done).length, total: dayTasks.length },
+    }
+  }
+
+  // Recent topics for a subject: from your Pomodoros, plus topics of old presets.
+  function recentTopics(subject) {
+    const key = (subject || 'General').trim().toLowerCase()
+    const fromSessions = Object.values(focusBySubject[key]?.topics || {})
+      .sort((a, b) => b.last - a.last)
+      .map(topic => topic.name)
+    const fromPresets = pomodoros
+      .filter(preset => preset.user_id === user?.id && (preset.subject || 'General').trim().toLowerCase() === key)
+      .map(preset => (preset.topic || preset.name || '').trim())
+      .filter(Boolean)
+    const seen = new Set()
+    return [...fromSessions, ...fromPresets].filter(topic => {
+      const topicKey = topic.toLowerCase()
+      if (seen.has(topicKey)) return false
+      seen.add(topicKey)
+      return true
+    }).slice(0, 8)
+  }
 
   const weekSessions = useMemo(() => {
     const start = new Date(today)
     start.setHours(0, 0, 0, 0)
     start.setDate(start.getDate() - 6)
-    return mySessions.filter(item => new Date(item.started_at) >= start)
+    return mySessions.filter(item => parseTime(item.started_at) >= start)
   }, [mySessions])
 
+  // Per subject, counting each moment once (see workSegments): clock-in time that
+  // isn't inside a Pomodoro shows as General.
   const subjectStats = useMemo(() => {
     const stats = {}
-    mySessions.forEach(session => {
-      const sub = (session.subject || 'General').trim()
-      if (!stats[sub]) {
-        stats[sub] = {
+    const ensure = name => {
+      if (!stats[name]) {
+        stats[name] = {
           totalMinutes: 0,
           todayMinutes: 0,
           weekMinutes: 0,
@@ -378,32 +645,30 @@ function App() {
           kinds: {},
         }
       }
-      const mins = session.minutes || 0
-      stats[sub].totalMinutes += mins
-      stats[sub].sessionCount += 1
-
-      if (session.started_at && localDateKey(new Date(session.started_at)) === todayKey) {
-        stats[sub].todayMinutes += mins
-      }
-
-      if (session.started_at) {
-        const sessionDate = new Date(session.started_at)
-        const weekAgo = new Date(today)
-        weekAgo.setDate(today.getDate() - 6)
-        weekAgo.setHours(0, 0, 0, 0)
-        if (sessionDate >= weekAgo) {
-          stats[sub].weekMinutes += mins
-        }
-      }
+      return stats[name]
+    }
+    myAllSessions.forEach(session => {
+      ensure((session.subject || 'General').trim()).sessionCount += 1
+    })
+    const [dayStart, dayEnd] = dayBounds(todayKey)
+    const weekAgo = new Date(dayStart)
+    weekAgo.setDate(weekAgo.getDate() - 6)
+    workSegments(myAllSessions, new Date(0), new Date()).forEach(segment => {
+      const session = segment.item
+      const entry = ensure((session.subject || 'General').trim())
+      const mins = segment.seconds / 60
+      entry.totalMinutes += mins
+      entry.todayMinutes += overlapSeconds(segment, dayStart, dayEnd) / 60
+      entry.weekMinutes += overlapSeconds(segment, weekAgo, dayEnd) / 60
 
       const topicName = (session.topic || 'General study').trim()
-      stats[sub].topics[topicName] = (stats[sub].topics[topicName] || 0) + mins
+      entry.topics[topicName] = (entry.topics[topicName] || 0) + mins
 
       const kindName = (session.mode || 'Pomodoro').trim()
-      stats[sub].kinds[kindName] = (stats[sub].kinds[kindName] || 0) + mins
+      entry.kinds[kindName] = (entry.kinds[kindName] || 0) + mins
     })
     return stats
-  }, [mySessions, todayKey])
+  }, [myAllSessions, todayKey, liveTick])
 
   const subjectData = useMemo(() => {
     const totals = {}
@@ -414,46 +679,6 @@ function App() {
       .map(([name, minutes]) => ({ name, hours: (minutes / 60).toFixed(1) }))
       .sort((a, b) => b.hours - a.hours)
   }, [weekSessions])
-
-  async function saveSession(payload) {
-    try {
-      const response = await fetch(`${API}/api/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })
-      if (response.ok) {
-        const saved = await response.json()
-        setSessions(prev => [saved, ...prev])
-        await refreshData()
-      }
-    } catch (e) {
-      console.error('Failed to save session', e)
-    }
-  }
-
-  async function savePomodoroState(running, remaining, paused = false) {
-    if (!user?.id) return
-    const duration = mode === 'Focus' ? focusLength * 60 : breakLength * 60
-    await fetch(`${API}/api/pomodoro-state/${user.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        running,
-        paused,
-        mode,
-        duration_seconds: running ? remaining : duration,
-        remaining_seconds: remaining,
-        started_at: running ? new Date().toISOString() : null,
-        preset_id: selectedPomodoro?.id || null,
-      }),
-    }).catch(() => { })
-  }
-
-  function stopTimer() {
-    savePomodoroState(false, seconds, true)
-    setIsRunning(false)
-  }
 
   async function clockIn() {
     if (!user) return
@@ -471,7 +696,6 @@ function App() {
         const active = await response.json()
         setClockSession(active)
         setSessions(prev => [active, ...prev])
-        setClockSeconds(0)
         await refreshData()
       }
     } catch (error) {
@@ -490,87 +714,61 @@ function App() {
       if (response.ok) {
         const ended = await response.json()
         setSessions(prev => prev.map(s => s.id === ended.id ? ended : s))
-        setClockSeconds(0)
         await refreshData()
+        // Evening clock-out: suggest the daily report if you haven't posted one today.
+        const hour = new Date().getHours()
+        if (hour >= 18 || hour < STUDY_DAY_START_HOUR) openDailyReport({ onlyIfMissing: true })
       }
     } catch (error) {
       console.error('Clock-out failed', error)
     }
   }
 
-  async function startPomodoro() {
-    if ('Notification' in window && Notification.permission === 'default') {
-      await Notification.requestPermission()
+  useEffect(() => {
+    if (!reportReminder || !user) return
+    const key = `studypals-report-reminded-${user.id}-${reportDayKey}`
+    try {
+      if (localStorage.getItem(key)) return
+      localStorage.setItem(key, '1')
+    } catch {
+      // ignore: worst case you see the reminder again
     }
-    await savePomodoroState(true, seconds, false)
-    setIsRunning(true)
-  }
-
-  async function createPomodoro(event) {
-    event.preventDefault()
-    if (!presetName.trim()) return
-    const response = await fetch(`${API}/api/pomodoros`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: user.id,
-        name: presetName.trim(),
-        subject: presetSubject.trim() || 'General',
-        topic: presetTopic.trim(),
-        focus_minutes: presetFocus,
-        break_minutes: presetBreak,
-      }),
-    })
-    if (response.ok) {
-      setPresetName('')
-      setPresetTopic('')
-      await refreshData()
+    const message = 'It’s past 8 PM: time to post your daily report.'
+    setNotification(message)
+    window.setTimeout(() => setNotification(''), 8000)
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification('BuddyPals', { body: message })
+      } catch {
+        // some browsers only allow notifications from a service worker
+      }
     }
+  }, [reportReminder, reportDayKey, user?.id])
+
+  async function loadReports(userId, limit = 14) {
+    const response = await fetch(`${API}/api/reports?user_id=${userId}&limit=${limit}`)
+    return response.ok ? response.json() : []
   }
 
-  async function deletePomodoro(presetId) {
-    const response = await fetch(`${API}/api/pomodoros/${presetId}`, { method: 'DELETE' })
-    if (response.ok) {
-      if (selectedPomodoro?.id === presetId) setSelectedPomodoro(null)
-      await refreshData()
+  async function openDailyReport({ onlyIfMissing = false } = {}) {
+    if (!user) return
+    let reports = []
+    try {
+      reports = await loadReports(user.id, 5)
+    } catch {
+      reports = []
     }
+    setMyReports(reports)
+    const dayKeyNow = studyDayKey()
+    if (onlyIfMissing && reports.some(item => item.report?.date === dayKeyNow)) return
+    setReportOpen(true)
   }
 
-  function beginEditingPomodoro(preset) {
-    setEditingPomodoro({
-      ...preset,
-    })
-  }
-
-  async function savePomodoroEdit(event) {
-    event.preventDefault()
-    if (!editingPomodoro?.name.trim()) return
-    const response = await fetch(`${API}/api/pomodoros/${editingPomodoro.id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: user.id,
-        name: editingPomodoro.name.trim(),
-        subject: editingPomodoro.subject.trim() || 'General',
-        topic: editingPomodoro.topic?.trim() || '',
-        focus_minutes: Number(editingPomodoro.focus_minutes),
-        break_minutes: Number(editingPomodoro.break_minutes),
-        sub_tasks: Array.isArray(editingPomodoro.sub_tasks) ? editingPomodoro.sub_tasks : [],
-      }),
-    })
-    if (response.ok) {
-      setEditingPomodoro(null)
-      await refreshData()
+  async function postDailyReport(report) {
+    await chat.postReport(report)
+    if (selectedMemberId === user?.id) {
+      loadReports(user.id).then(setMemberReports).catch(() => { })
     }
-  }
-
-  function selectPomodoro(preset) {
-    if (isRunning) return
-    setSelectedPomodoro(preset)
-    setFocusLength(preset.focus_minutes)
-    setBreakLength(preset.break_minutes)
-    setSeconds(preset.focus_minutes * 60)
-    setMode('Focus')
   }
 
   async function addChecklist(event) {
@@ -606,14 +804,14 @@ function App() {
     setUser(null)
   }
 
-  const timeLabel = `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
   const totalClockSeconds = clockSeconds + clockElapsedSeconds
   const clockTimeLabel = `${String(Math.floor(totalClockSeconds / 3600)).padStart(2, '0')}:${String(Math.floor((totalClockSeconds % 3600) / 60)).padStart(2, '0')}:${String(totalClockSeconds % 60).padStart(2, '0')}`
   const weekDates = Array.from({ length: 7 }, (_, index) => {
     const date = new Date(today)
-    date.setDate(today.getDate() - 6 + index)
+    date.setDate(today.getDate() - 6 + index + weekOffset * 7)
     return date
   })
+  const weekLabel = date => date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
 
   const subjectGroups = useMemo(() => {
     const map = new Map()
@@ -657,21 +855,17 @@ function App() {
     const completed = mySessions.filter(item =>
       item.mode === 'Pomodoro' &&
       item.started_at &&
-      localDateKey(new Date(item.started_at)) === todayKey
+      localDateKey(parseTime(item.started_at)) === todayKey
     )
     const seconds = completed.reduce((total, item) =>
-      total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
+      total + sessionSeconds(item), 0)
+    const worked = todayMinutes * 60
     return {
       count: completed.length,
       minutes: Math.floor(seconds / 60),
-      selected: selectedPomodoro
-        ? completed.filter(item =>
-          item.subject === selectedPomodoro.subject &&
-          item.topic === (selectedPomodoro.topic || selectedPomodoro.name)
-        ).length
-        : 0,
+      focusPercent: worked ? Math.min(100, Math.round((seconds / worked) * 100)) : 0,
     }
-  }, [mySessions, todayKey, selectedPomodoro])
+  }, [mySessions, todayKey, todayMinutes])
 
   const monthDays = useMemo(() => {
     const year = calendarMonth.getFullYear()
@@ -694,17 +888,6 @@ function App() {
     )
   }
 
-  function getPresetStats(preset) {
-    const matching = sessions.filter(item =>
-      item.mode === 'Pomodoro' &&
-      item.subject === preset.subject &&
-      item.topic === (preset.topic || preset.name)
-    )
-    const seconds = matching.reduce((total, item) =>
-      total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
-    return { count: matching.length, minutes: Math.floor(seconds / 60) }
-  }
-
   function formatDuration(seconds) {
     const hours = Math.floor(seconds / 3600)
     const minutes = Math.floor((seconds % 3600) / 60)
@@ -713,40 +896,198 @@ function App() {
   }
 
   const selectedMember = users.find(member => member.id === selectedMemberId) || null
+  // "All" or a date older than the recent window needs this member's older history.
+  const needsMemberHistory = Boolean(selectedMember) &&
+    (memberPeriod === 'All' || (memberPeriod === 'Date' && memberDate < recentCutoffDayKey()))
+  // Your own page reuses the history already fetched when the app opened.
+  const isOwnPage = selectedMember?.id === user?.id
+  const olderHistory = isOwnPage ? ownHistory : memberHistory[selectedMember?.id]
+  const memberHistoryLoading = needsMemberHistory && !olderHistory
+
+  useEffect(() => {
+    if (!needsMemberHistory || isOwnPage || memberHistory[selectedMember.id]) return
+    const memberId = selectedMember.id
+    fetch(`${API}/api/sessions?user_id=${memberId}`)
+      .then(response => (response.ok ? response.json() : null))
+      .then(rows => {
+        if (rows) setMemberHistory(current => ({ ...current, [memberId]: rows }))
+      })
+      .catch(() => { })
+  }, [needsMemberHistory, selectedMember?.id, isOwnPage])
+
   const memberSessionRange = useMemo(() => {
     if (!selectedMember) return []
-    if (memberPeriod === 'Date') {
-      return sessions
-        .filter(item => item.user_id === selectedMember.id && item.started_at && localDateKey(new Date(item.started_at)) === memberDate)
-        .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))
-    }
+    const [from, to] = memberRangeBounds()
+    const recent = sessions.filter(item => item.user_id === selectedMember.id)
+    const source = needsMemberHistory ? mergeSessions(olderHistory, recent) : recent
+    return source
+      .filter(item => secondsBetween(item, from, to) > 0)
+      .sort((a, b) => parseTime(b.started_at) - parseTime(a.started_at))
+  }, [sessions, selectedMember, memberPeriod, memberDate, liveTick, needsMemberHistory, olderHistory])
+
+  function memberRangeBounds() {
+    if (memberPeriod === 'Date') return dayBounds(memberDate)
     const now = new Date()
     const cutoff = new Date(now)
     if (memberPeriod === 'Today') cutoff.setHours(0, 0, 0, 0)
     if (memberPeriod === '7 days') cutoff.setDate(now.getDate() - 6)
     if (memberPeriod === '30 days') cutoff.setDate(now.getDate() - 29)
     if (memberPeriod === 'All') cutoff.setTime(0)
-    return sessions
-      .filter(item => item.user_id === selectedMember.id && new Date(item.started_at) >= cutoff)
-      .sort((a, b) => new Date(b.started_at) - new Date(a.started_at))
-  }, [sessions, selectedMember, memberPeriod, memberDate])
+    return [cutoff, now]
+  }
+
+  useEffect(() => {
+    if (!selectedMember?.id) {
+      setMemberReports([])
+      return
+    }
+    let cancelled = false
+    loadReports(selectedMember.id)
+      .then(reports => {
+        if (!cancelled) setMemberReports(reports)
+      })
+      .catch(() => { })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedMember?.id, liveTick])
+
+  // Opening a member's page: fold the reports list and fetch fresh data, so their
+  // time and status are current without waiting for a refresh.
+  useEffect(() => {
+    setReportsExpanded(false)
+    if (selectedMember?.id) refreshLive()
+  }, [selectedMember?.id])
+
+  // All-time worked time per member for the Group cards (each moment counted once).
+  // The server keeps everyone's all-time total of finished sessions; a running
+  // clock-in is added here so the number keeps growing between refreshes.
+  const memberWorkedTotals = useMemo(() => {
+    const totals = {}
+    users.forEach(member => {
+      const recent = sessions.filter(item => item.user_id === member.id)
+      const finished = recent.filter(item => item.ended_at)
+      const serverTotal = workedTotals[member.id] ?? workedTotals[String(member.id)]
+      let total = serverTotal ?? workSummary(finished, new Date(0), new Date()).worked
+      const running = recent.filter(item => !item.ended_at)
+      if (running.length) {
+        // Only the stretch since the clock-in started changes; count it once.
+        const from = new Date(Math.min(...running.map(item => parseTime(item.started_at).getTime())))
+        const to = new Date()
+        total += workSummary(recent, from, to).worked - workSummary(finished, from, to).worked
+      }
+      totals[member.id] = total
+    })
+    return totals
+  }, [users, sessions, workedTotals, liveTick])
 
   const memberStats = useMemo(() => {
     if (!selectedMember) return null
     const memberSessions = memberSessionRange
-    const seconds = memberSessions.reduce((total, item) =>
-      total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
+    const [from, to] = memberRangeBounds()
+    const summary = workSummary(memberSessions, from, to)
+    const seconds = summary.worked
+    const focused = summary.focused
+
+    // Per subject: time (each moment once), sessions and Pomodoros. Sessions under
+    // a minute (accidental clock-ins) don't count as a session.
     const subjectTotals = {}
-    memberSessions.forEach(item => {
-      subjectTotals[item.subject] = (subjectTotals[item.subject] || 0) +
-        (item.seconds ?? ((item.minutes || 0) * 60))
+    const ensureSubject = name => {
+      if (!subjectTotals[name]) subjectTotals[name] = { name, seconds: 0, count: 0, pomodoros: 0 }
+      return subjectTotals[name]
+    }
+    summary.segments.forEach(segment => {
+      ensureSubject(segment.item.subject || 'General').seconds += segment.seconds
     })
-    const subjects = Object.entries(subjectTotals)
-      .map(([name, amount]) => ({ name, seconds: amount }))
+    memberSessions.forEach(item => {
+      const entry = ensureSubject(item.subject || 'General')
+      if (secondsBetween(item, from, to) >= 60) entry.count += 1
+      if (item.mode === 'Pomodoro') entry.pomodoros += 1
+    })
+    const subjects = Object.values(subjectTotals)
+      .filter(subject => subject.seconds >= 1)
+      .map(subject => ({ ...subject, seconds: Math.floor(subject.seconds) }))
       .sort((a, b) => b.seconds - a.seconds)
     const completedPomodoros = memberSessions.filter(item => item.mode === 'Pomodoro').length
-    return { seconds, subjects, completedPomodoros }
-  }, [memberSessionRange, selectedMember])
+    const sessionCount = subjects.reduce((total, subject) => total + subject.count, 0)
+
+    // Activity chart: hour by hour for one day, day by day up to a month, else month by month.
+    const buckets = []
+    let activityTitle
+    let xTitle
+    if (memberPeriod === 'Today' || memberPeriod === 'Date') {
+      activityTitle = 'Hour by hour'
+      xTitle = 'Time of day'
+      for (let hour = 0; hour < 24; hour += 1) {
+        const start = new Date(from)
+        start.setHours(hour, 0, 0, 0)
+        const end = new Date(from)
+        end.setHours(hour + 1, 0, 0, 0)
+        const hourName = h => `${h % 12 || 12}${h % 24 < 12 ? 'am' : 'pm'}`
+        buckets.push({ from: start, to: end, label: hour % 3 === 0 ? hourName(hour) : '', title: `${hourName(hour)}–${hourName(hour + 1)}` })
+      }
+    } else if (memberPeriod === '7 days' || memberPeriod === '30 days') {
+      activityTitle = 'Day by day'
+      xTitle = 'Date'
+      const day = new Date(from)
+      day.setHours(0, 0, 0, 0)
+      let index = 0
+      while (day < to) {
+        const end = new Date(day)
+        end.setDate(end.getDate() + 1)
+        const weekly = memberPeriod === '7 days'
+        const showLabel = weekly || index % 5 === 0
+        buckets.push({
+          from: new Date(Math.max(day.getTime(), from.getTime())),
+          to: end,
+          label: showLabel ? (weekly ? day.toLocaleDateString(undefined, { weekday: 'short' }) : String(day.getDate())) : '',
+          sub: showLabel ? (weekly ? String(day.getDate()) : day.toLocaleDateString(undefined, { month: 'short' })) : '',
+          title: day.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }),
+        })
+        day.setDate(day.getDate() + 1)
+        index += 1
+      }
+    } else {
+      activityTitle = 'Month by month'
+      xTitle = 'Month'
+      const starts = memberSessions.map(item => parseTime(item.started_at)).filter(Boolean)
+      const month = starts.length ? new Date(Math.min(...starts)) : new Date(to)
+      month.setDate(1)
+      month.setHours(0, 0, 0, 0)
+      const earliest = new Date(to.getFullYear(), to.getMonth() - 11, 1)
+      if (month < earliest) month.setTime(earliest.getTime())
+      while (month < to) {
+        const end = new Date(month.getFullYear(), month.getMonth() + 1, 1)
+        buckets.push({
+          from: new Date(month),
+          to: end,
+          label: month.toLocaleDateString(undefined, { month: 'short' }),
+          sub: String(month.getFullYear()).slice(2),
+          title: month.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }),
+        })
+        month.setTime(end.getTime())
+      }
+    }
+    buckets.forEach(bucket => {
+      bucket.clock = 0
+      bucket.pomodoro = 0
+      bucket.other = 0
+      summary.segments.forEach(segment => {
+        bucket[segment.kind] += overlapSeconds(segment, bucket.from, bucket.to)
+      })
+      bucket.total = bucket.clock + bucket.pomodoro + bucket.other
+    })
+    // Y axis: pick a round step (5m, 10m, … 12h) so there are at most 4 gridlines.
+    const max = Math.max(0, ...buckets.map(bucket => bucket.total))
+    const steps = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 432000]
+    const step = steps.find(value => max / value <= 4) || steps[steps.length - 1]
+    const axisMax = Math.max(step, Math.ceil(max / step) * step)
+    const ticks = []
+    for (let value = 0; value <= axisMax; value += step) ticks.push(value)
+    const activity = { title: activityTitle, xTitle, buckets, max, axisMax, ticks }
+
+    return { seconds, focused, subjects, completedPomodoros, sessionCount, activity }
+  }, [memberSessionRange, selectedMember, memberPeriod, memberDate, liveTick])
 
   if (!user) return <GoogleLogin onLogin={setUser} />
 
@@ -771,6 +1112,7 @@ function App() {
             <span>{label}</span>
           </button>
         ))}
+
         <button className="rail-item rail-profile" title="Sign out" onClick={signOut}>
           {typeof user.avatar === 'string' && user.avatar.startsWith('http')
             ? <img src={user.avatar} alt="" />
@@ -822,13 +1164,13 @@ function App() {
           ))}
           {!users.length && <p className="empty-copy">No group members yet.</p>}
         </div>
-        <button className="settings-link" onClick={() => setShowSettings(true)}><Settings size={16} /> Timer settings</button>
+        <button className="settings-link" onClick={() => setActivePage('Timer')}><Settings size={16} /> Focus timer</button>
       </aside>
 
       <main className="workspace">
         <header className="topbar">
           <nav>
-            {['Overview', 'Timer', 'Calendar', 'Syllabus', 'Group'].map(label => (
+            {PAGES.map(label => (
               <button key={label} className={activePage === label ? 'top-link active' : 'top-link'} onClick={() => setActivePage(label)}>
                 {label}
               </button>
@@ -840,7 +1182,24 @@ function App() {
               <strong>{user.xp || 0}</strong>
               <span>XP</span>
             </div>
-            <button className="top-add" onClick={() => setShowManual(true)}><Plus size={16} /> Add work</button>
+            {/* Chat opens as a movable window over whatever page you're on. */}
+            <button
+              className={chatOpen ? 'topbar-chat open' : 'topbar-chat'}
+              title={chatOpen ? 'Close chat' : 'Group chat'}
+              aria-expanded={chatOpen}
+              onClick={() => setChatOpen(value => !value)}
+            >
+              <MessageCircle size={15} />
+              <span>Chat</span>
+              {chat.unreadCount > 0 && !chatOpen && (
+                <i className="nav-badge">{chat.unreadCount > 99 ? '99+' : chat.unreadCount}</i>
+              )}
+              {reportReminder && (
+                <i className="report-reminder-dot" title="Today’s daily report isn’t posted yet" aria-label="Daily report reminder">
+                  <BellRing size={10} />
+                </i>
+              )}
+            </button>
           </div>
         </header>
 
@@ -861,21 +1220,37 @@ function App() {
                   <Clock3 size={18} />
                   <div>
                     <strong>Work schedule</strong>
-                    <span>{weekDates[0].toLocaleDateString()} - {weekDates[6].toLocaleDateString()}</span>
+                    <span>
+                      {weekLabel(weekDates[0])} – {weekLabel(weekDates[6])}
+                      {weekOffset !== 0 && (
+                        <button type="button" className="schedule-today" onClick={() => setWeekOffset(0)}>Back to this week</button>
+                      )}
+                    </span>
                   </div>
                 </div>
                 <div className="today-hours">
                   <strong>{(todayMinutes / 60).toFixed(1)}h</strong>
                   <span>worked today</span>
                 </div>
-                <div className="schedule-arrows"><button><ChevronLeft size={15} /></button><button><ChevronRight size={15} /></button></div>
+                <div className="schedule-arrows">
+                  <button type="button" onClick={() => setWeekOffset(offset => offset - 1)} title="Previous week" aria-label="Previous week">
+                    <ChevronLeft size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWeekOffset(offset => Math.min(0, offset + 1))}
+                    disabled={weekOffset === 0}
+                    title={weekOffset === 0 ? 'This is the latest week' : 'Next week'}
+                    aria-label="Next week"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </div>
               </div>
               <div className="week-strip">
                 {weekDates.map((date, index) => {
                   const key = localDateKey(date)
-                  const minutes = mySessions
-                    .filter(item => item.started_at && localDateKey(new Date(item.started_at)) === key)
-                    .reduce((total, item) => total + item.minutes, 0)
+                  const minutes = workSummary(mySessions, ...dayBounds(key)).worked / 60
                   return (
                     <div className={key === todayKey ? 'day-cell active' : 'day-cell'} key={key}>
                       <span>{date.toLocaleDateString(undefined, { weekday: 'short' })}</span>
@@ -889,37 +1264,17 @@ function App() {
 
             <div className="insight-grid">
               <section className="content-card timer-card">
-                <div className="card-heading"><div><p>POMODORO</p><h2>{mode} timer</h2></div><button onClick={() => setShowSettings(true)}><Settings size={15} /></button></div>
-                {pomodoros.length > 0 && (
-                  <select
-                    className="pomodoro-select"
-                    value={selectedPomodoro?.id || ''}
-                    onChange={event => {
-                      const preset = pomodoros.find(item => item.id === Number(event.target.value))
-                      if (!preset) return
-                      setSelectedPomodoro(preset)
-                      setFocusLength(preset.focus_minutes)
-                      setBreakLength(preset.break_minutes)
-                      setSeconds(preset.focus_minutes * 60)
-                      setMode('Focus')
-                      setIsRunning(false)
-                    }}
-                    disabled={isRunning}
-                  >
-                    {pomodoros.map(preset => (
-                      <option value={preset.id} key={preset.id}>
-                        {preset.name} · {preset.focus_minutes}/{preset.break_minutes} min
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <div className="timer-body">
-                  <div className="timer-ring"><strong>{timeLabel}</strong><span>{isRunning ? 'IN SESSION' : 'READY'}</span></div>
-                  <button className="timer-button" onClick={isRunning ? stopTimer : startPomodoro}>
-                    {isRunning ? <Square size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
-                    {isRunning ? 'Stop session' : 'Start session'}
-                  </button>
+                <div className="card-heading">
+                  <div><p>POMODORO</p><h2>{focusTimer.run ? (focusTimer.run.mode === 'Focus' ? 'Focusing' : 'On a break') : 'Focus timer'}</h2></div>
+                  <button onClick={() => setActivePage('Timer')} title="Set up on the Timer page"><Settings size={15} /></button>
                 </div>
+                <TimerFace timer={focusTimer} tone="light" size="small" />
+                <p className="timer-card-plan">
+                  {(focusTimer.run?.plan || focusTimer.plan).subject}
+                  {(focusTimer.run?.plan || focusTimer.plan).topic ? ` · ${(focusTimer.run?.plan || focusTimer.plan).topic}` : ''}
+                </p>
+                <TimerControls timer={focusTimer} compact />
+                <GoalPrompt timer={focusTimer} />
               </section>
 
 
@@ -1117,202 +1472,47 @@ function App() {
                   <header className="timer-workspace-header">
                     <div>
                       <p className="eyebrow">FOCUS TIMER</p>
-                      <h2>Timer workspace</h2>
+                      <h2>Pomodoro</h2>
                     </div>
                   </header>
                   <div className="pomodoro-stats">
-                    <div><span>Completed today</span><strong>{pomodoroStats.count}</strong></div>
-                    <div><span>Focus tracked</span><strong>{pomodoroStats.minutes}<small> min</small></strong></div>
-                    <div><span>Selected Pomodoros</span><strong>{pomodoroStats.selected}</strong></div>
+                    <div><span>Pomodoros today</span><strong>{pomodoroStats.count}</strong></div>
+                    <div><span>Focused today</span><strong>{formatDuration(pomodoroStats.minutes * 60)}</strong></div>
+                    <div><span>Focus share of worked time</span><strong>{pomodoroStats.focusPercent}<small>%</small></strong></div>
                   </div>
                   <div className="timer-workspace-grid">
                     <section className="active-pomodoro">
-                      <p className="eyebrow">{selectedPomodoro ? 'SELECTED POMODORO' : 'QUICK TIMER'}</p>
-                      <h3>{selectedPomodoro?.name || 'Standard focus'}</h3>
-                      <span>{selectedPomodoro ? `${selectedPomodoro.subject}${selectedPomodoro.topic ? ` · ${selectedPomodoro.topic}` : ''}` : `${focusLength} minutes focus`}</span>
-                      <div className="workspace-timer-ring">
-                        <strong>{timeLabel}</strong>
-                        <span>{isRunning ? `${mode.toUpperCase()} SESSION` : 'READY'}</span>
-                      </div>
-                      <button className="workspace-start" onClick={isRunning ? stopTimer : startPomodoro}>
-                        {isRunning ? <Square size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
-                        {isRunning ? 'Stop Pomodoro' : 'Start Pomodoro'}
-                      </button>
+                      <p className="eyebrow">{focusTimer.run ? (focusTimer.run.mode === 'Focus' ? 'FOCUSING ON' : 'BREAK') : 'READY TO FOCUS'}</p>
+                      <h3>{(focusTimer.run?.plan || focusTimer.plan).topic || (focusTimer.run?.plan || focusTimer.plan).subject}</h3>
+                      <span>
+                        {(focusTimer.run?.plan || focusTimer.plan).topic ? (focusTimer.run?.plan || focusTimer.plan).subject : 'Add a topic to track it separately'}
+                      </span>
+                      <TimerFace timer={focusTimer} />
+                      {(focusTimer.run?.plan || focusTimer.plan).goal && (
+                        <p className="focus-goal-line">Goal: {(focusTimer.run?.plan || focusTimer.plan).goal}</p>
+                      )}
+                      <TimerControls timer={focusTimer} />
+                      {!focusTimer.run && !clockSession && (
+                        <p className="focus-plan-line">Starting will also clock you in.</p>
+                      )}
+                      <AlertStatus timer={focusTimer} />
+                      <GoalPrompt timer={focusTimer} />
                     </section>
 
-                    <section className="pomodoro-library">
-                      <div className="library-heading">
-                        <div><p className="eyebrow">SUBJECT POMODOROS</p><h3>{subjectGroups.length} subjects</h3></div>
-                        <div className="timer-header-actions">
-                          <button
-                            type="button"
-                            className="secondary-button"
-                            onClick={() => {
-                              setEditingSubject(null)
-                              setShowSubjectModal(true)
-                            }}
-                          >
-                            <Plus size={13} /> New Subject
-                          </button>
-                        </div>
-                      </div>
-                      <div className="subject-pomodoro-list">
-                        {subjectGroups.map((group, index) => {
-                          const stats = subjectStats[group.name]
-                          const totalHours = stats?.totalMinutes ? (stats.totalMinutes / 60).toFixed(1) : 0
-                          const kindsList = Object.entries(stats?.kinds || {}).sort((a, b) => b[1] - a[1])
+                    <div className="timer-right-column">
+                      <TimerSetup
+                        timer={focusTimer}
+                        subjectNames={subjectGroups.map(group => group.name)}
+                        deletableSubjects={Object.fromEntries(subjectGroups.filter(group => group.id).map(group => [group.name, group.id]))}
+                        onDeleteSubject={(id, name) => deleteSubject(id, name)}
+                        recentTopics={recentTopics}
+                        onNewSubject={() => {
+                          setEditingSubject(null)
+                          setShowSubjectModal(true)
+                        }}
+                      />
 
-                          return (
-                            <section className="subject-pomodoro" key={group.name}>
-                              <header>
-                                <div className={`subject-index subject-index-${index % 5}`}>{group.name.slice(0, 1).toUpperCase()}</div>
-                                <div className="subject-header-info">
-                                  <strong>{group.name}</strong>
-                                  {group.description && <span className="subject-header-desc">{group.description}</span>}
-                                  <span className="subject-pomodoro-count">
-                                    {group.presets.length} Pomodoro{group.presets.length === 1 ? '' : 's'}
-                                    {' · '}
-                                    <strong>{totalHours}h logged</strong>
-                                    {kindsList.length > 0 && (
-                                      <span className="subject-kinds-inline">
-                                        {' (' + kindsList.map(([k, m]) => `${(m / 60).toFixed(1)}h ${k}`).join(', ') + ')'}
-                                      </span>
-                                    )}
-                                  </span>
-                                </div>
-                                <div className="subject-header-actions">
-                                  <button
-                                    type="button"
-                                    className="add-preset-to-subject-btn"
-                                    title={`Add Pomodoro to ${group.name}`}
-                                    onClick={() => {
-                                      setPomodoroSubjectTarget(group.name)
-                                      setShowSettings(true)
-                                    }}
-                                  >
-                                    <Plus size={13} /> Add Pomodoro
-                                  </button>
-                                  {group.id && (
-                                    <button
-                                      type="button"
-                                      className="subject-delete-btn"
-                                      title={`Delete ${group.name}`}
-                                      onClick={() => deleteSubject(group.id)}
-                                    >
-                                      ×
-                                    </button>
-                                  )}
-                                </div>
-                              </header>
-                              <div className="subject-pomodoro-items">
-                                {group.presets.map(preset => (
-                                  <div
-                                    className={selectedPomodoro?.id === preset.id ? 'preset-card selected' : 'preset-card'}
-                                    key={preset.id}
-                                    onClick={() => selectPomodoro(preset)}
-                                    role="button"
-                                    tabIndex={0}
-                                    onKeyDown={event => {
-                                      if (event.key === 'Enter' || event.key === ' ') selectPomodoro(preset)
-                                    }}
-                                  >
-                                    {editingPomodoro?.id === preset.id ? (
-                                      <form className="preset-edit-form" onSubmit={savePomodoroEdit} onClick={event => event.stopPropagation()}>
-                                        <input
-                                          value={editingPomodoro.name}
-                                          onChange={event => setEditingPomodoro(current => ({ ...current, name: event.target.value }))}
-                                          aria-label="Pomodoro title"
-                                        />
-                                        <input
-                                          value={editingPomodoro.topic || ''}
-                                          onChange={event => setEditingPomodoro(current => ({ ...current, topic: event.target.value }))}
-                                          aria-label="Topic"
-                                        />
-                                        <input
-                                          className="preset-subtasks-input"
-                                          value={(editingPomodoro.sub_tasks || []).join(', ')}
-                                          onChange={event => setEditingPomodoro(current => ({
-                                            ...current,
-                                            sub_tasks: event.target.value.split(',').map(value => value.trim()).filter(Boolean),
-                                          }))}
-                                          aria-label="Small tasks, separated by commas"
-                                          placeholder="Small tasks, separated by commas"
-                                        />
-                                        <div>
-                                          <input type="number" min="1" value={editingPomodoro.focus_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, focus_minutes: Number(event.target.value) }))} aria-label="Focus minutes" />
-                                          <input type="number" min="1" value={editingPomodoro.break_minutes} onChange={event => setEditingPomodoro(current => ({ ...current, break_minutes: Number(event.target.value) }))} aria-label="Break minutes" />
-                                          <button type="submit">Save</button>
-                                          <button type="button" onClick={() => setEditingPomodoro(null)}>Cancel</button>
-                                        </div>
-                                      </form>
-                                    ) : (
-                                      <>
-                                        <div>
-                                          <strong>{preset.name}</strong>
-                                          <span>
-                                            {preset.topic || 'General topic'} · {getPresetStats(preset).count} done · {getPresetStats(preset).minutes} min
-                                          </span>
-                                          {(preset.sub_tasks || []).length > 0 && (
-                                            <div className="preset-subtasks">
-                                              {preset.sub_tasks.slice(0, 3).map(task => (
-                                                <span key={task}>✓ {task}</span>
-                                              ))}
-                                            </div>
-                                          )}
-                                        </div>
-                                        <div className="preset-duration">
-                                          <strong>{preset.focus_minutes}</strong>
-                                          <span>min focus</span>
-                                        </div>
-                                        <div className="preset-actions">
-                                          <button
-                                            type="button"
-                                            onClick={event => {
-                                              event.stopPropagation()
-                                              beginEditingPomodoro(preset)
-                                            }}
-                                            aria-label={`Edit ${preset.name}`}
-                                          >
-                                            <Settings size={12} />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            className="preset-delete"
-                                            onClick={event => {
-                                              event.stopPropagation()
-                                              deletePomodoro(preset.id)
-                                            }}
-                                            aria-label={`Delete ${preset.name}`}
-                                          >
-                                            ×
-                                          </button>
-                                        </div>
-                                      </>
-                                    )}
-                                  </div>
-                                ))}
-                                {!group.presets.length && (
-                                  <div className="empty-subject-presets">
-                                    <span>No Pomodoros created for {group.name} yet.</span>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setPomodoroSubjectTarget(group.name)
-                                        setShowSettings(true)
-                                      }}
-                                    >
-                                      <Plus size={12} /> Add Pomodoro
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </section>
-                          )
-                        })}
-                        {!subjectGroups.length && <p className="empty-state">No subjects yet. Click "+ New Subject" to create one.</p>}
-                      </div>
-                    </section>
-
+                    </div>
                   </div>
                 </div>
               )
@@ -1341,9 +1541,8 @@ function App() {
                       {!selectedMember ? (
                         <div className="group-member-grid">
                           {users.map(member => {
-                            const memberSessions = sessions.filter(item => item.user_id === member.id)
-                            const memberSeconds = memberSessions.reduce((total, item) =>
-                              total + (item.seconds ?? ((item.minutes || 0) * 60)), 0)
+                            const memberSeconds = memberWorkedTotals[member.id] || 0
+                            const isIn = Boolean(activeClockSession(member.id))
                             return (
                               <button
                                 className="group-member-card"
@@ -1357,11 +1556,11 @@ function App() {
                                   }
                                 </div>
                                 <div className="group-member-copy">
-                                  <strong>{member.name}</strong>
+                                  <strong><i className={`presence-dot ${isIn ? 'in' : 'out'}`} title={isIn ? 'Clocked in' : 'Clocked out'} />{member.name}</strong>
                                   <span>{member.streak ? `${member.streak} day streak` : 'No streak yet'}</span>
                                 </div>
                                 <div className="group-member-stats">
-                                  <span><strong>{formatDuration(memberSeconds)}</strong> tracked</span>
+                                  <span><strong>{formatDuration(memberSeconds)}</strong> worked</span>
                                   <span><strong>{member.xp || 0}</strong> XP</span>
                                 </div>
                               </button>
@@ -1381,6 +1580,17 @@ function App() {
                             <div>
                               <strong>{selectedMember.name}</strong>
                               <span>{selectedMember.email}</span>
+                              {(() => {
+                                const active = activeClockSession(selectedMember.id)
+                                return (
+                                  <span className={`presence-label ${active ? 'in' : 'out'}`}>
+                                    <i className={`presence-dot ${active ? 'in' : 'out'}`} />
+                                    {active
+                                      ? `Clocked in since ${parseTime(active.started_at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                                      : 'Clocked out'}
+                                  </span>
+                                )
+                              })()}
                             </div>
                             <div className="member-period">
                               {['Today', '7 days', '30 days', 'All'].map(period => (
@@ -1402,6 +1612,8 @@ function App() {
                                     setMemberDate(event.target.value)
                                     setMemberPeriod('Date')
                                   }}
+                                  // Picking the same date again doesn't fire onChange, so switch on focus too.
+                                  onFocus={() => setMemberPeriod('Date')}
                                   title="Filter by specific date"
                                 />
                               </div>
@@ -1409,18 +1621,77 @@ function App() {
                           </div>
 
                           <div className="member-stat-grid">
-                            <div><span>Tracked time</span><strong>{formatDuration(memberStats?.seconds || 0)}</strong></div>
-                            <div><span>Study sessions</span><strong>{memberSessionRange.length}</strong></div>
+                            <div className="tracked-stat">
+                              <span>
+                                Worked
+                                <button
+                                  className="stat-refresh"
+                                  onClick={refreshLive}
+                                  disabled={liveRefreshing}
+                                  title="Refresh to see live time"
+                                  aria-label="Refresh tracked time"
+                                >
+                                  <RefreshCw size={11} className={liveRefreshing ? 'spinning' : ''} />
+                                </button>
+                              </span>
+                              <strong>{formatDuration(memberStats?.seconds || 0)}</strong>
+                              <small>
+                                {liveRefreshing || memberHistoryLoading
+                                  ? 'Updating…'
+                                  : liveUpdatedAt
+                                    ? `Updated ${liveUpdatedAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`
+                                    : 'Tap ↻ for live time'}
+                              </small>
+                            </div>
+                            <div className="tracked-stat">
+                              <span>Focused</span>
+                              <strong>{formatDuration(memberStats?.focused || 0)}</strong>
+                              <small>
+                                {memberStats?.seconds
+                                  ? `${Math.round((memberStats.focused / memberStats.seconds) * 100)}% of worked time`
+                                  : 'Pomodoro time'}
+                              </small>
+                            </div>
                             <div><span>Pomodoros</span><strong>{memberStats?.completedPomodoros || 0}</strong></div>
                             <div><span>XP</span><strong>{selectedMember.xp || 0}</strong></div>
                           </div>
+
+                          {/* Daily reports: one slim line with the latest; expands to the full list. */}
+                          {memberReports.length > 0 && (() => {
+                            const latest = memberReports[0].report || {}
+                            const summary = latest.notes || latest.plan || `${Math.round((latest.worked || 0) / 360) / 10}h worked`
+                            return (
+                              <section className={reportsExpanded ? 'member-report-strip open' : 'member-report-strip'}>
+                                <button type="button" className="report-strip-toggle" onClick={() => setReportsExpanded(value => !value)} aria-expanded={reportsExpanded}>
+                                  <ClipboardList size={14} />
+                                  <b>Latest report</b>
+                                  <span className="strip-date">{reportDateLabel(latest.date)}</span>
+                                  <span className="strip-summary">{summary}</span>
+                                  <span className="strip-action">
+                                    {reportsExpanded ? 'Hide' : memberReports.length > 1 ? `Show all ${memberReports.length}` : 'Show'}
+                                    <ChevronDown size={13} />
+                                  </span>
+                                </button>
+                                {reportsExpanded && (
+                                  <div className="member-reports">
+                                    {memberReports.map(item => (
+                                      <article className="member-report" key={item.id}>
+                                        <header>{reportDateLabel(item.report?.date)}</header>
+                                        <ReportBody report={item.report} />
+                                      </article>
+                                    ))}
+                                  </div>
+                                )}
+                              </section>
+                            )
+                          })()}
 
                           <div className="member-detail-grid">
                             <section className="member-panel">
                               <div className="member-panel-heading"><p className="eyebrow">SUBJECTS</p><h3>Time by subject</h3></div>
                               {memberStats?.subjects.length ? memberStats.subjects.map(subject => (
-                                <div className="member-subject-row" key={subject.name}>
-                                  <strong>{subject.name}</strong>
+                                <div className="member-subject-row member-work-row" key={subject.name}>
+                                  <strong>{subject.name}<small>{subject.count} {subject.count === 1 ? 'session' : 'sessions'}{subject.pomodoros ? ` · ${subject.pomodoros} Pomodoro` : ''}</small></strong>
                                   <span>{formatDuration(subject.seconds)}</span>
                                   <div><span style={{ width: `${memberStats.seconds ? Math.max(5, subject.seconds / memberStats.seconds * 100) : 0}%` }} /></div>
                                 </div>
@@ -1428,22 +1699,52 @@ function App() {
                             </section>
 
                             <section className="member-panel">
-                              <div className="member-panel-heading"><p className="eyebrow">CLOCK LOG</p><h3>Working sessions</h3></div>
-                              <div className="member-session-list">
-                                {memberSessionRange.slice(0, 12).map(item => (
-                                  <div className="member-session" key={item.id}>
-                                    <div>
-                                      <strong>{item.subject}</strong>
-                                      <span>{item.topic}</span>
+                              <div className="member-panel-heading"><p className="eyebrow">ACTIVITY</p><h3>{memberStats?.activity.title}</h3></div>
+                              <div className="activity-legend">
+                                <span><i className="seg-pomodoro" />Focused (Pomodoro)</span>
+                                <span><i className="seg-clock" />Worked</span>
+                                {memberStats?.activity.buckets.some(bucket => bucket.other > 0) && (
+                                  <span><i className="seg-other" />Manual entry</span>
+                                )}
+                              </div>
+                              {memberStats?.activity.max ? (
+                                <div className="activity-figure">
+                                  <span className="activity-y-title">Time worked</span>
+                                  <div className="activity-body">
+                                    <div className="activity-y-axis">
+                                      {memberStats.activity.ticks.map(value => (
+                                        <span key={value} style={{ bottom: `${value / memberStats.activity.axisMax * 100}%` }}>
+                                          {value ? formatDuration(value).replace(' 0m', '') : '0'}
+                                        </span>
+                                      ))}
                                     </div>
-                                    <div>
-                                      <strong>{formatDuration(item.seconds ?? ((item.minutes || 0) * 60))}</strong>
-                                      <span>{new Date(item.started_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
+                                    <div className="activity-plot">
+                                      <div className="activity-grid">
+                                        {memberStats.activity.ticks.map(value => (
+                                          <i key={value} style={{ bottom: `${value / memberStats.activity.axisMax * 100}%` }} />
+                                        ))}
+                                      </div>
+                                      <div className="activity-chart">
+                                        {memberStats.activity.buckets.map(bucket => (
+                                          <div className="activity-col" key={bucket.from.getTime()} title={`${bucket.title}: ${formatDuration(bucket.total)} worked${bucket.pomodoro ? `, ${formatDuration(bucket.pomodoro)} focused` : ''}`}>
+                                            <div className="activity-stack">
+                                              {['clock', 'pomodoro', 'other'].map(kind => bucket[kind] > 0 && (
+                                                <span key={kind} className={`seg-${kind}`} style={{ height: `${bucket[kind] / memberStats.activity.axisMax * 100}%` }} />
+                                              ))}
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                      <div className="activity-x-axis">
+                                        {memberStats.activity.buckets.map(bucket => (
+                                          <small key={bucket.from.getTime()}><span>{bucket.label}</span>{bucket.sub ? <span className="activity-x-sub">{bucket.sub}</span> : null}</small>
+                                        ))}
+                                      </div>
                                     </div>
                                   </div>
-                                ))}
-                                {!memberSessionRange.length && <p className="empty-state">No clock or Pomodoro entries yet.</p>}
-                              </div>
+                                  <span className="activity-x-title">{memberStats.activity.xTitle}</span>
+                                </div>
+                              ) : <p className="empty-state">No sessions in this period.</p>}
                             </section>
 
                             <section className="member-panel">
@@ -1458,14 +1759,36 @@ function App() {
                             </section>
 
                             <section className="member-panel">
-                              <div className="member-panel-heading"><p className="eyebrow">POMODOROS</p><h3>Preset library</h3></div>
-                              {pomodoros.filter(preset => preset.user_id === selectedMember.id).map(preset => (
-                                <div className="member-pomodoro" key={preset.id}>
-                                  <div><strong>{preset.name}</strong><span>{preset.subject}{preset.topic ? ` · ${preset.topic}` : ''}</span></div>
-                                  <strong>{preset.focus_minutes}<small>m</small></strong>
-                                </div>
-                              ))}
-                              {!pomodoros.some(preset => preset.user_id === selectedMember.id) && <p className="empty-state">No Pomodoro presets created.</p>}
+                              <div className="member-panel-heading"><p className="eyebrow">POMODOROS</p><h3>Focus topics</h3></div>
+                              {(() => {
+                                const topics = {}
+                                memberSessionRange.filter(item => item.mode === 'Pomodoro').forEach(item => {
+                                  const subject = item.subject || 'General'
+                                  const topic = item.topic && !['focus', 'pomodoro focus'].includes(item.topic.toLowerCase()) ? item.topic : ''
+                                  const key = `${subject}|${topic}`.toLowerCase()
+                                  if (!topics[key]) topics[key] = { key, subject, topic, count: 0, seconds: 0, goals: 0, goalsDone: 0 }
+                                  topics[key].count += 1
+                                  topics[key].seconds += sessionSeconds(item)
+                                  if (item.goal) {
+                                    topics[key].goals += 1
+                                    if (item.goal_done) topics[key].goalsDone += 1
+                                  }
+                                })
+                                const list = Object.values(topics).sort((a, b) => b.seconds - a.seconds).slice(0, 8)
+                                if (!list.length) return <p className="empty-state">No Pomodoros in this period.</p>
+                                return list.map(entry => (
+                                  <div className="member-pomodoro" key={entry.key}>
+                                    <div>
+                                      <strong>{entry.topic || entry.subject}</strong>
+                                      <span>
+                                        {entry.topic ? `${entry.subject} · ` : ''}{entry.count} Pomodoro{entry.count === 1 ? '' : 's'}
+                                        {entry.goals ? ` · goals ${entry.goalsDone}/${entry.goals} done` : ''}
+                                      </span>
+                                    </div>
+                                    <strong>{formatDuration(entry.seconds)}</strong>
+                                  </div>
+                                ))
+                              })()}
                             </section>
                           </div>
                         </div>
@@ -1562,7 +1885,34 @@ function App() {
       </div>
     )
   }
-  { showManual && <ManualModal user={user} onClose={() => setShowManual(false)} onSave={saveSession} /> }
+  {confirmDialog}
+  {chatOpen && (
+    <ChatPanel
+      chat={chat}
+      user={user}
+      users={users}
+      onOpenReport={() => openDailyReport()}
+      confirm={confirm}
+      onClose={() => setChatOpen(false)}
+      reportReminder={reportReminder}
+    />
+  )}
+  {reportOpen && (() => {
+    const dateKey = studyDayKey()
+    const todays = myReports.find(item => item.report?.date === dateKey)
+    const yesterdayPlan = myReports.find(item => item.report?.date < dateKey)?.report?.plan || ''
+    return (
+      <DailyReportModal
+        dateKey={dateKey}
+        stats={buildDailyReport(dateKey)}
+        existing={todays?.report}
+        yesterdayPlan={yesterdayPlan}
+        onPost={postDailyReport}
+        afterMidnight={new Date().getHours() < STUDY_DAY_START_HOUR}
+        onClose={() => setReportOpen(false)}
+      />
+    )
+  })()}
   {
     showCalendarEvent && (
       <CalendarEventModal
@@ -1607,31 +1957,6 @@ function App() {
           setEditingSubject(null)
         }}
         onSave={saveSubject}
-      />
-    )
-  }
-  {
-    showSettings && (
-      <SettingsModal
-        user={user}
-        presets={pomodoros}
-        subjects={subjects}
-        targetSubject={pomodoroSubjectTarget}
-        focusLength={focusLength}
-        breakLength={breakLength}
-        onClose={() => {
-          setShowSettings(false)
-          setPomodoroSubjectTarget('')
-        }}
-        onSave={(focus, rest) => {
-          setFocusLength(focus)
-          setBreakLength(rest)
-          setSeconds(focus * 60)
-          setMode('Focus')
-          setShowSettings(false)
-          setPomodoroSubjectTarget('')
-        }}
-        onPresetsChange={refreshData}
       />
     )
   }
@@ -1697,41 +2022,6 @@ function CalendarEventModal({ user, initialDate, event, onClose, onSave, onDelet
   )
 }
 
-function ManualModal({ user, onClose, onSave }) {
-  const [subject, setSubject] = useState('General')
-  const [topic, setTopic] = useState('')
-  const [minutes, setMinutes] = useState(60)
-  const [mode, setMode] = useState('Practice')
-
-  async function save(event) {
-    event.preventDefault()
-    await onSave({
-      user_id: user.id,
-      subject,
-      topic: topic || 'General study',
-      mode,
-      minutes: Number(minutes),
-      started_at: new Date(Date.now() - Number(minutes) * 60000).toISOString(),
-      ended_at: new Date().toISOString(),
-    })
-    onClose()
-  }
-
-  return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal" onMouseDown={event => event.stopPropagation()}>
-        <div className="modal-heading"><div><p>MANUAL ENTRY</p><h2>Add working time</h2></div><button onClick={onClose}>×</button></div>
-        <form onSubmit={save}>
-          <label>Subject<input value={subject} onChange={event => setSubject(event.target.value)} /></label>
-          <label>Topic<input value={topic} onChange={event => setTopic(event.target.value)} placeholder="What did you work on?" /></label>
-          <div className="form-row"><label>Minutes<input type="number" min="1" value={minutes} onChange={event => setMinutes(event.target.value)} /></label><label>Work type<select value={mode} onChange={event => setMode(event.target.value)}>{['Practice', 'Revision', 'Lecture', 'Mock test', 'Deep work'].map(value => <option key={value}>{value}</option>)}</select></label></div>
-          <button className="primary-button" type="submit"><Plus size={16} /> Add work</button>
-        </form>
-      </div>
-    </div>
-  )
-}
-
 function SubjectModal({ initialSubject, onClose, onSave }) {
   const [name, setName] = useState(initialSubject?.name || '')
   const [description, setDescription] = useState(initialSubject?.description || '')
@@ -1775,117 +2065,6 @@ function SubjectModal({ initialSubject, onClose, onSave }) {
             <button className="primary-button" type="submit"><Plus size={15} /> {initialSubject ? 'Save Changes' : 'Create Subject'}</button>
           </div>
         </form>
-      </div>
-    </div>
-  )
-}
-
-function SettingsModal({ user, presets, subjects = [], targetSubject = '', focusLength, breakLength, onSave, onClose, onPresetsChange }) {
-  const [focus, setFocus] = useState(focusLength)
-  const [rest, setRest] = useState(breakLength)
-  const [name, setName] = useState('')
-  const [subject, setSubject] = useState(targetSubject || 'General')
-  const [topic, setTopic] = useState('')
-  const [subTasks, setSubTasks] = useState([])
-  const [subTaskDraft, setSubTaskDraft] = useState('')
-
-  useEffect(() => {
-    if (targetSubject) setSubject(targetSubject)
-  }, [targetSubject])
-
-  async function createPreset(event) {
-    event.preventDefault()
-    if (!name.trim()) return
-    const response = await fetch(`${API}/api/pomodoros`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        user_id: user.id,
-        name: name.trim(),
-        subject: subject.trim() || 'General',
-        topic: topic.trim(),
-        focus_minutes: focus,
-        break_minutes: rest,
-        sub_tasks: subTasks,
-      }),
-    })
-    if (response.ok) {
-      setName('')
-      setTopic('')
-      setSubTasks([])
-      setSubTaskDraft('')
-      await onPresetsChange()
-    }
-  }
-
-  async function deletePreset(presetId) {
-    const response = await fetch(`${API}/api/pomodoros/${presetId}`, { method: 'DELETE' })
-    if (response.ok) await onPresetsChange()
-  }
-
-  return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal small-modal" onMouseDown={event => event.stopPropagation()}>
-        <div className="modal-heading"><div><p>POMODORO</p><h2>Timer settings</h2></div><button onClick={onClose}>×</button></div>
-        <div className="form-row"><label>Focus minutes<input type="number" min="1" value={focus} onChange={event => setFocus(Number(event.target.value))} /></label><label>Break minutes<input type="number" min="1" value={rest} onChange={event => setRest(Number(event.target.value))} /></label></div>
-        <div className="preset-list">
-          {presets.map(preset => (
-            <div key={preset.id}>
-              <span><strong>{preset.name}</strong><small>{preset.subject}{preset.topic ? ` · ${preset.topic}` : ''}</small></span>
-              <button onClick={() => deletePreset(preset.id)} aria-label={`Delete ${preset.name}`}>×</button>
-            </div>
-          ))}
-        </div>
-        <form className="preset-form" onSubmit={createPreset}>
-          <label>Preset name<input value={name} onChange={event => setName(event.target.value)} placeholder="Deep study" /></label>
-          <div className="form-row">
-            <label>
-              Subject
-              <input
-                list="preset-subject-list"
-                value={subject}
-                onChange={event => setSubject(event.target.value)}
-              />
-              <datalist id="preset-subject-list">
-                {subjects.map(sub => (
-                  <option key={sub.id || sub.name} value={sub.name} />
-                ))}
-              </datalist>
-            </label>
-            <label>Topic<input value={topic} onChange={event => setTopic(event.target.value)} /></label>
-          </div>
-          <label>
-            Small tasks
-            <div className="subtask-add-row">
-              <input
-                value={subTaskDraft}
-                onChange={event => setSubTaskDraft(event.target.value)}
-                placeholder="Example: Solve 10 problems"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  const value = subTaskDraft.trim()
-                  if (!value) return
-                  setSubTasks(current => [...current, value])
-                  setSubTaskDraft('')
-                }}
-              >Add</button>
-            </div>
-          </label>
-          {subTasks.length > 0 && (
-            <div className="subtask-create-list">
-              {subTasks.map((task, index) => (
-                <span key={`${task}-${index}`}>
-                  {task}
-                  <button type="button" onClick={() => setSubTasks(current => current.filter((_, taskIndex) => taskIndex !== index))}>×</button>
-                </span>
-              ))}
-            </div>
-          )}
-          <button className="primary-button" type="submit"><Plus size={15} /> Create Pomodoro</button>
-        </form>
-        <button className="primary-button" onClick={() => onSave(focus, rest)}>Save settings</button>
       </div>
     </div>
   )
