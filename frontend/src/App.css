@@ -1094,3 +1094,4 @@ button.focus-alert{cursor:pointer}
 .task-carried{margin-left:8px;font-size:9px;color:#b06a2b;background:#fbeee2;border-radius:8px;padding:1px 6px;white-space:nowrap}
 .member-event>span{border-style:dashed}
 .member-event small{margin-left:auto;font-size:9px;color:#99958b;white-space:nowrap}
+.clock-button:disabled{opacity:.55;cursor:not-allowed}

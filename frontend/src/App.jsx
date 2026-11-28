@@ -692,6 +692,31 @@ function App() {
       .sort((a, b) => b.hours - a.hours)
   }, [weekSessions])
 
+  // The Clock in/out button locks for 3 seconds after a click (longer if the server
+  // is slow), so a double click can't clock you in and straight back out.
+  const CLOCK_BUTTON_LOCK_MS = 3000
+  const clockLockRef = useRef(false)
+  const [clockLocked, setClockLocked] = useState(false)
+  const [clockPending, setClockPending] = useState(null) // 'in' | 'out' while the request runs
+
+  async function handleClockButton() {
+    if (clockLockRef.current) return
+    clockLockRef.current = true
+    setClockLocked(true)
+    const action = clockSession ? 'out' : 'in'
+    setClockPending(action)
+    const clickedAt = Date.now()
+    try {
+      await (action === 'out' ? clockOut() : clockIn())
+    } finally {
+      setClockPending(null)
+      window.setTimeout(() => {
+        clockLockRef.current = false
+        setClockLocked(false)
+      }, Math.max(0, CLOCK_BUTTON_LOCK_MS - (Date.now() - clickedAt)))
+    }
+  }
+
   async function clockIn() {
     if (!user) return
     try {
@@ -1142,8 +1167,8 @@ function App() {
           }
           <span className="presence">{clockSession ? 'In' : 'Out'}</span>
           <strong className="profile-clock">{clockTimeLabel}</strong>
-          <button className="clock-button" onClick={clockSession ? clockOut : clockIn}>
-            {clockSession ? 'Clock out' : 'Clock in'}
+          <button className="clock-button" onClick={handleClockButton} disabled={clockLocked} aria-busy={Boolean(clockPending)}>
+            {clockPending === 'in' ? 'Clocking in…' : clockPending === 'out' ? 'Clocking out…' : clockSession ? 'Clock out' : 'Clock in'}
           </button>
         </div>
         <div className="profile-details">
