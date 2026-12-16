@@ -1,0 +1,9 @@
+# AI Usage Log
+
+Record meaningful AI-assisted work. Keep entries factual and specific enough for review.
+
+| Date | Task | Tool/model | Prompt summary | Output used? | What I changed/rejected and why | Verified by |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Backend restructuring planning/support | Agy / Gemini | Asked for help restructuring the FastAPI backend toward a modular `backend/app/` layout (routers, services, models, schemas, core) while preserving behavior. | Partial | Used the modular structure and separation guidance; rejected any broad rewrite that would change API behavior or move code without verification. Kept the current `backend/main.py` working until incremental refactors are tested. | Manual code review; planned smoke tests of existing API endpoints after refactor. |
+| 2026-12-16 | Standards documentation | opencode | Asked to create StudyPals standards/docs files (AGENTS, coding standards, specs, PR template, env example) without modifying source code. | Yes | Used the documentation structure and project-specific content; adjusted details to match the actual repo state (existing `backend/main.py`, current commands, current env vars) and avoided inventing unimplemented features. | Manual review of file contents against repository files and command/config references. |
+| 2026-12-16 | Test suite drafting/support | Agy / Gemini | Asked for help designing/creating tests for StudyPals backend behavior (session timing/XP, tasks, chat/reports, auth checks). | Partial | Accepted test-case ideas and structure; rejected or planned to revise assumptions that did not match current API behavior, data shapes, or auth model. Added/kept focus on regression-prone logic and auth/ownership cases. | Run pytest/unit/integration tests locally (or CI) and review failing cases against expected behavior. |
