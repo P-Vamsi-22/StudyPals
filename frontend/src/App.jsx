@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   CalendarDays, Check, ChevronLeft, ChevronRight, Clock3, Flame,
   LayoutDashboard, ListChecks, LogOut, Plus, Settings, ArrowLeft,
-  Timer, Trophy, Users, Zap, BookOpen, RefreshCw, MessageCircle, BellRing, ClipboardList, ChevronDown,
+  Timer, Trophy, Users, UserPlus, Zap, BookOpen, RefreshCw, MessageCircle, BellRing, ClipboardList, ChevronDown,
 } from 'lucide-react'
 import Syllabus from './Syllabus.jsx'
 import { useFocusTimer } from './focusTimer.js'
@@ -339,6 +339,7 @@ function App() {
   const [friendError, setFriendError] = useState('')
   const [friendRequests, setFriendRequests] = useState([])
   const [friends, setFriends] = useState([])
+  const [sentRequests, setSentRequests] = useState([])
   const [reportsExpanded, setReportsExpanded] = useState(false)
   const chat = useGroupChat({ api: API, user, open: chatOpen })
   // After 8 PM, remind you if today's daily report isn't posted yet.
@@ -481,12 +482,14 @@ function App() {
 
   async function refreshFriendLists() {
     if (!user) return
-    const [requestsRes, friendsRes] = await Promise.all([
+    const [requestsRes, friendsRes, sentRes] = await Promise.all([
       fetch(`${API}/api/friends/requests?user_id=${user.id}`),
       fetch(`${API}/api/friends?user_id=${user.id}`),
+      fetch(`${API}/api/friends/sent?user_id=${user.id}`),
     ])
     if (requestsRes.ok) setFriendRequests(await requestsRes.json())
     if (friendsRes.ok) setFriends(await friendsRes.json())
+    if (sentRes.ok) setSentRequests(await sentRes.json())
   }
 
   async function refreshFriendDashboard() {
@@ -1265,7 +1268,7 @@ function App() {
           ))}
           {users.length <= 1 && <p className="empty-copy">Add friends to see their study progress here!</p>}
         </div>
-        <button className="settings-link" onClick={() => setFriendsOpen(true)}><Users size={16} /> Friends{friendRequests.length > 0 ? ` (${friendRequests.length})` : ''}</button>
+        <button className="settings-link" onClick={() => setFriendsOpen(true)}><UserPlus size={16} /> Friends{friendRequests.length > 0 ? ` (${friendRequests.length})` : ''}</button>
         <button className="settings-link" onClick={() => setActivePage('Timer')}><Settings size={16} /> Focus timer</button>
       </aside>
 
@@ -1280,7 +1283,7 @@ function App() {
           </nav>
           <div className="topbar-actions">
             <button className="topbar-chat" onClick={() => setFriendsOpen(true)} title="Manage friends" aria-label="Manage friends">
-              <Users size={15} /><span>Friends</span>
+              <UserPlus size={15} /><span>Friends</span>
               {friendRequests.length > 0 && <i className="nav-badge">{friendRequests.length > 99 ? '99+' : friendRequests.length}</i>}
             </button>
             <div className="topbar-xp" title="Your XP">
@@ -1676,10 +1679,7 @@ function App() {
                             )
                           })}
                           {users.length <= 1 && (
-                            <div className="empty-state">
-                              <p>Add friends to see their study progress here!</p>
-                              <button className="primary-button" onClick={() => setFriendsOpen(true)}>Find friends</button>
-                            </div>
+                            <p className="empty-state">Add friends to see their study progress here!</p>
                           )}
                         </div>
                       ) : (
@@ -2045,13 +2045,13 @@ function App() {
           ))}
         </section>
         <section className="friends-section">
-          <h3>My Friends <span>{friends.length}</span></h3>
-          {!friends.length && <p className="empty-copy">Your accepted friends will show here.</p>}
-          {friends.map(friend => (
-            <div className="friend-row" key={friend.id}>
-              <FriendAvatar user={friend.user} />
-              <div><strong>{friend.user.name}</strong><small>{friend.user.email}</small></div>
-              <button className="friend-secondary" onClick={() => removeFriend(friend.id)}>Unfriend</button>
+          <h3>Sent Requests <span>{sentRequests.length}</span></h3>
+          {!sentRequests.length && <p className="empty-copy">No pending sent requests.</p>}
+          {sentRequests.map(request => (
+            <div className="friend-row" key={request.id}>
+              <FriendAvatar user={request.user} />
+              <div><strong>{request.user.name}</strong><small>{request.user.email}</small></div>
+              <span className="friends-feedback">Pending</span>
             </div>
           ))}
         </section>

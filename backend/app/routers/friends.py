@@ -68,6 +68,19 @@ def incoming_friend_requests(user_id: int):
         ]
 
 
+@router.get("/api/friends/sent", response_model=list[FriendWithUserResponse])
+def sent_friend_requests(user_id: int):
+    with Session(engine) as db:
+        requests = db.exec(select(Friendship).where(
+            Friendship.requester_id == user_id,
+            Friendship.status == "pending",
+        ).order_by(Friendship.created_at.desc())).all()
+        return [
+            {"id": item.id, "user": db.get(User, item.addressee_id), "status": item.status, "created_at": item.created_at}
+            for item in requests
+        ]
+
+
 def _respond_friend_request(request_id: int, user_id: int, status: str):
     with Session(engine) as db:
         item = db.get(Friendship, request_id)
