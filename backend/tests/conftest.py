@@ -58,8 +58,7 @@ def engine(monkeypatch):
     )
     SQLModel.metadata.create_all(test_engine)
 
-    # Routes in both the legacy and restructured app use this module-level
-    # engine. Patch the database module too when the package exposes one.
+    # Patch engine everywhere it was imported
     monkeypatch.setattr(app_module, "engine", test_engine, raising=False)
     database_module = sys.modules.get("app.core.database")
     if database_module is None:
@@ -69,6 +68,9 @@ def engine(monkeypatch):
             database_module = None
     if database_module is not None:
         monkeypatch.setattr(database_module, "engine", test_engine, raising=False)
+    for mod_name, mod in list(sys.modules.items()):
+        if mod_name.startswith("app.routers.") and mod and hasattr(mod, "engine"):
+            monkeypatch.setattr(mod, "engine", test_engine)
 
     # Startup runs PostgreSQL-only ALTER statements in the legacy app. Tables
     # have already been created from SQLModel metadata above.
