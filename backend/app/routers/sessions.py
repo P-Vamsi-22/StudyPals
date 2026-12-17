@@ -78,8 +78,14 @@ def sessions(user_id: Optional[int] = None, since: Optional[str] = None):
 
 
 @router.get("/api/stats/worked", response_model=dict[str, int])
-def worked_totals():
-    return get_worked_totals()
+def worked_totals(user_id: int | None = None):
+    totals = get_worked_totals()
+    if user_id is None:
+        return totals
+    from app.routers.friends import get_friend_user_ids
+    with Session(engine) as db:
+        visible_ids = get_friend_user_ids(db, user_id)
+    return {k: v for k, v in totals.items() if int(k) in visible_ids}
 
 
 @router.post("/api/sessions", response_model=StudySessionResponse)

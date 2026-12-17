@@ -275,6 +275,17 @@ function GoogleLogin({ onLogin }) {
   )
 }
 
+function FriendAvatar({ user: friend }) {
+  return (
+    <div className={typeof friend.avatar === 'string' && friend.avatar.startsWith('http') ? 'member-avatar photo' : 'member-avatar'}>
+      {typeof friend.avatar === 'string' && friend.avatar.startsWith('http')
+        ? <img src={friend.avatar} alt="" />
+        : friend.avatar?.[0] || friend.name?.[0]
+      }
+    </div>
+  )
+}
+
 function App() {
   const today = new Date()
   const todayKey = localDateKey(today)
@@ -323,6 +334,11 @@ function App() {
   const [ownHistory, setOwnHistory] = useState([])
   const [memberHistory, setMemberHistory] = useState({})
   const [workedTotals, setWorkedTotals] = useState({})
+  const [friendsOpen, setFriendsOpen] = useState(false)
+  const [friendEmail, setFriendEmail] = useState('')
+  const [friendError, setFriendError] = useState('')
+  const [friendRequests, setFriendRequests] = useState([])
+  const [friends, setFriends] = useState([])
   const [reportsExpanded, setReportsExpanded] = useState(false)
   const chat = useGroupChat({ api: API, user, open: chatOpen })
   // After 8 PM, remind you if today's daily report isn't posted yet.
@@ -352,14 +368,15 @@ function App() {
   }
 
   async function refreshData() {
+    if (!user?.id) return
     try {
       const [usersRes, , tasksRes, pomodorosRes, subjectsRes, totalsRes] = await Promise.allSettled([
-        fetch(`${API}/api/users`),
+        fetch(`${API}/api/users?user_id=${user.id}`),
         loadSessions(),
         fetch(`${API}/api/tasks`),
         fetch(`${API}/api/pomodoros`),
         fetch(`${API}/api/subjects`),
-        fetch(`${API}/api/stats/worked`),
+        fetch(`${API}/api/stats/worked?user_id=${user.id}`),
       ])
       if (totalsRes.status === 'fulfilled' && totalsRes.value.ok) {
         setWorkedTotals(await totalsRes.value.json())
@@ -447,12 +464,13 @@ function App() {
     setLiveRefreshing(true)
     try {
       const [usersRes, sessionsOk, totalsRes] = await Promise.all([
-        fetch(`${API}/api/users`),
+        fetch(`${API}/api/users?user_id=${user.id}`),
         loadSessions(),
-        fetch(`${API}/api/stats/worked`),
+        fetch(`${API}/api/stats/worked?user_id=${user.id}`),
       ])
       if (usersRes.ok) setUsers(await usersRes.json())
       if (totalsRes.ok) setWorkedTotals(await totalsRes.json())
+      await refreshFriendLists()
       if (usersRes.ok && sessionsOk) setLiveUpdatedAt(new Date())
     } catch (error) {
       console.error('Live refresh failed', error)
@@ -460,6 +478,52 @@ function App() {
       setLiveRefreshing(false)
     }
   }
+
+  async function refreshFriendLists() {
+    if (!user) return
+    const [requestsRes, friendsRes] = await Promise.all([
+      fetch(`${API}/api/friends/requests?user_id=${user.id}`),
+      fetch(`${API}/api/friends?user_id=${user.id}`),
+    ])
+    if (requestsRes.ok) setFriendRequests(await requestsRes.json())
+    if (friendsRes.ok) setFriends(await friendsRes.json())
+  }
+
+  async function refreshFriendDashboard() {
+    await Promise.all([refreshData(), refreshFriendLists()])
+  }
+
+  async function sendFriendRequest(event) {
+    event.preventDefault()
+    setFriendError('')
+    const response = await fetch(`${API}/api/friends/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ user_id: user.id, target_email: friendEmail.trim() }),
+    })
+    if (!response.ok) {
+      const detail = await response.json().catch(() => ({}))
+      setFriendError(detail.detail || 'Could not send friend request.')
+      return
+    }
+    setFriendEmail('')
+    setFriendError('Request sent.')
+    await refreshFriendLists()
+  }
+
+  async function respondToFriendRequest(requestId, action) {
+    const response = await fetch(`${API}/api/friends/requests/${requestId}/${action}?user_id=${user.id}`, { method: 'POST' })
+    if (response.ok) await refreshFriendDashboard()
+  }
+
+  async function removeFriend(friendshipId) {
+    const response = await fetch(`${API}/api/friends/${friendshipId}?user_id=${user.id}`, { method: 'DELETE' })
+    if (response.ok) await refreshFriendDashboard()
+  }
+
+  useEffect(() => {
+    refreshFriendLists().catch(() => {})
+  }, [user?.id])
 
   // Also fetch when you come back to the tab, and redraw running sessions every
   // minute (no server call) so a clocked-in member's time keeps growing on screen.
@@ -1176,7 +1240,7 @@ function App() {
           <span>{todayMinutes ? `${(todayMinutes / 60).toFixed(1)} hrs today` : 'No work logged today'}</span>
         </div>
         <div className="panel-rule" />
-        <div className="members-heading"><span>GROUP MEMBERS</span><span>{users.length}</span></div>
+        <div className="members-heading"><span>GROUP MEMBERS</span><span>{Math.max(0, users.length - 1)}</span></div>
         <div className="member-list">
           {users.map(member => (
             <button
@@ -1199,8 +1263,9 @@ function App() {
               <small>{member.xp || 0} XP</small>
             </button>
           ))}
-          {!users.length && <p className="empty-copy">No group members yet.</p>}
+          {users.length <= 1 && <p className="empty-copy">Add friends to see their study progress here!</p>}
         </div>
+        <button className="settings-link" onClick={() => setFriendsOpen(true)}><Users size={16} /> Friends{friendRequests.length > 0 ? ` (${friendRequests.length})` : ''}</button>
         <button className="settings-link" onClick={() => setActivePage('Timer')}><Settings size={16} /> Focus timer</button>
       </aside>
 
@@ -1214,6 +1279,10 @@ function App() {
             ))}
           </nav>
           <div className="topbar-actions">
+            <button className="topbar-chat" onClick={() => setFriendsOpen(true)} title="Manage friends" aria-label="Manage friends">
+              <Users size={15} /><span>Friends</span>
+              {friendRequests.length > 0 && <i className="nav-badge">{friendRequests.length > 99 ? '99+' : friendRequests.length}</i>}
+            </button>
             <div className="topbar-xp" title="Your XP">
               <Zap size={14} fill="currentColor" />
               <strong>{user.xp || 0}</strong>
@@ -1606,7 +1675,12 @@ function App() {
                               </button>
                             )
                           })}
-                          {!users.length && <p className="empty-state">No group members yet.</p>}
+                          {users.length <= 1 && (
+                            <div className="empty-state">
+                              <p>Add friends to see their study progress here!</p>
+                              <button className="primary-button" onClick={() => setFriendsOpen(true)}>Find friends</button>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <div className="member-detail">
@@ -1943,6 +2017,47 @@ function App() {
     )
   }
   {confirmDialog}
+  {friendsOpen && (
+    <div className="modal-backdrop" onMouseDown={() => setFriendsOpen(false)}>
+      <div className="modal friends-modal" onMouseDown={event => event.stopPropagation()}>
+        <div className="modal-heading">
+          <div><p>STUDY TOGETHER</p><h2>Friends</h2></div>
+          <button onClick={() => setFriendsOpen(false)} aria-label="Close friends">×</button>
+        </div>
+        <section className="friends-section">
+          <h3>Add Friend</h3>
+          <form onSubmit={sendFriendRequest}>
+            <label>Email address<input type="email" value={friendEmail} onChange={event => setFriendEmail(event.target.value)} placeholder="friend@example.com" required /></label>
+            <button className="primary-button" type="submit">Send Request</button>
+            {friendError && <p className="friends-feedback" role="status">{friendError}</p>}
+          </form>
+        </section>
+        <section className="friends-section">
+          <h3>Pending Requests <span>{friendRequests.length}</span></h3>
+          {!friendRequests.length && <p className="empty-copy">No incoming requests.</p>}
+          {friendRequests.map(request => (
+            <div className="friend-row" key={request.id}>
+              <FriendAvatar user={request.user} />
+              <div><strong>{request.user.name}</strong><small>{request.user.email}</small></div>
+              <button onClick={() => respondToFriendRequest(request.id, 'accept')}>Accept</button>
+              <button className="friend-secondary" onClick={() => respondToFriendRequest(request.id, 'reject')}>Reject</button>
+            </div>
+          ))}
+        </section>
+        <section className="friends-section">
+          <h3>My Friends <span>{friends.length}</span></h3>
+          {!friends.length && <p className="empty-copy">Your accepted friends will show here.</p>}
+          {friends.map(friend => (
+            <div className="friend-row" key={friend.id}>
+              <FriendAvatar user={friend.user} />
+              <div><strong>{friend.user.name}</strong><small>{friend.user.email}</small></div>
+              <button className="friend-secondary" onClick={() => removeFriend(friend.id)}>Unfriend</button>
+            </div>
+          ))}
+        </section>
+      </div>
+    </div>
+  )}
   {chatOpen && (
     <ChatPanel
       chat={chat}

@@ -77,6 +77,15 @@ class PomodoroState(SQLModel, table=True):
     plan: Optional[dict] = Field(default=None, sa_column=Column(JSON, nullable=True))
 
 
+class Friendship(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    requester_id: int = Field(foreign_key="user.id", index=True)
+    addressee_id: int = Field(foreign_key="user.id", index=True)
+    status: str = "pending"
+    created_at: str
+    updated_at: str
+
+
 class ChatMessage(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: int = Field(foreign_key="user.id", index=True)

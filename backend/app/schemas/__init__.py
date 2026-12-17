@@ -195,3 +195,30 @@ class ChatMessagesResponse(BaseModel):
 
 class DeleteResponse(BaseModel):
     deleted: bool
+
+
+class FriendRequestCreate(BaseModel):
+    user_id: int
+    target_email: str
+
+
+class FriendRequestRespond(BaseModel):
+    user_id: int
+
+
+class FriendshipResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    requester_id: int
+    addressee_id: int
+    status: str
+    created_at: str
+    updated_at: str
+
+
+class FriendWithUserResponse(BaseModel):
+    id: int
+    user: UserResponse
+    status: str
+    created_at: str

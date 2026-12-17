@@ -59,6 +59,11 @@ async def google_login(payload: GoogleLogin):
 
 
 @router.get("/api/users", response_model=list[UserResponse])
-def users():
+def users(user_id: int | None = None):
     with Session(engine) as db:
-        return db.exec(select(User).order_by(User.xp.desc())).all()
+        statement = select(User)
+        if user_id is not None:
+            from app.routers.friends import get_friend_user_ids
+            visible_ids = get_friend_user_ids(db, user_id)
+            statement = statement.where(User.id.in_(visible_ids))
+        return db.exec(statement.order_by(User.xp.desc())).all()
