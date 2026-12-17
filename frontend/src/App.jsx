@@ -235,6 +235,7 @@ function GoogleLogin({ onLogin }) {
       }
       const user = await result.json()
       localStorage.setItem('fivefold-user', JSON.stringify(user))
+      localStorage.setItem('fivefold-login-at', String(Date.now()))
       onLogin(user)
     } catch (authError) {
       setError(authError.message)
@@ -246,11 +247,11 @@ function GoogleLogin({ onLogin }) {
   return (
     <main className="login-page">
       <section className="login-art" aria-hidden="true">
-        <div className="orbit orbit-one"><span>1</span></div>
-        <div className="orbit orbit-two"><span>5</span></div>
+        <div className="orbit orbit-one"><span></span></div>
+        <div className="orbit orbit-two"><span></span></div>
         <div className="art-copy">
           <span>THE GROUP STUDY ROOM</span>
-          <h2>One goal.<br />Five minds.</h2>
+          <h2>Study smarter.<br />Together.</h2>
         </div>
       </section>
       <section className="login-panel">
@@ -291,7 +292,15 @@ function App() {
   const todayKey = localDateKey(today)
   const [user, setUser] = useState(() => {
     try {
-      return JSON.parse(localStorage.getItem('fivefold-user'))
+      const saved = JSON.parse(localStorage.getItem('fivefold-user'))
+      if (!saved) return null
+      const loginTime = localStorage.getItem('fivefold-login-at')
+      if (loginTime && Date.now() - Number(loginTime) > 3 * 24 * 60 * 60 * 1000) {
+        localStorage.removeItem('fivefold-user')
+        localStorage.removeItem('fivefold-login-at')
+        return null
+      }
+      return saved
     } catch {
       return null
     }
@@ -905,6 +914,7 @@ function App() {
 
   function signOut() {
     localStorage.removeItem('fivefold-user')
+    localStorage.removeItem('fivefold-login-at')
     setUser(null)
   }
 
