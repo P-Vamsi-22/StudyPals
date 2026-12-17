@@ -222,3 +222,14 @@ class FriendWithUserResponse(BaseModel):
     user: UserResponse
     status: str
     created_at: str
+
+
+class AiChatRequest(BaseModel):
+    user_id: int
+    message: str
+    history: list[dict] = []
+
+
+class AiChatResponse(BaseModel):
+    reply: str
+    tool_calls_made: list[str] = []

@@ -236,7 +236,8 @@ function GoogleLogin({ onLogin }) {
       const user = await result.json()
       localStorage.setItem('fivefold-user', JSON.stringify(user))
       localStorage.setItem('fivefold-login-at', String(Date.now()))
-      onLogin(user)
+      localStorage.setItem('fivefold-google-token', response.credential)
+      onLogin(user, response.credential)
     } catch (authError) {
       setError(authError.message)
     } finally {
@@ -305,6 +306,7 @@ function App() {
       return null
     }
   })
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem('fivefold-google-token') || '')
   const [users, setUsers] = useState([])
   const [sessions, setSessions] = useState([])
   const [liveTick, setLiveTick] = useState(0)
@@ -915,6 +917,8 @@ function App() {
   function signOut() {
     localStorage.removeItem('fivefold-user')
     localStorage.removeItem('fivefold-login-at')
+    localStorage.removeItem('fivefold-google-token')
+    setAuthToken('')
     setUser(null)
   }
 
@@ -1203,7 +1207,7 @@ function App() {
     return { seconds, focused, subjects, completedPomodoros, sessionCount, activity }
   }, [memberSessionRange, selectedMember, memberPeriod, memberDate, liveTick])
 
-  if (!user) return <GoogleLogin onLogin={setUser} />
+  if (!user) return <GoogleLogin onLogin={(u, token) => { setUser(u); if (token) setAuthToken(token) }} />
 
   return (
     <div className="app-shell">
@@ -2073,6 +2077,8 @@ function App() {
       chat={chat}
       user={user}
       users={users}
+      api={API}
+      authToken={authToken}
       onOpenReport={() => openDailyReport()}
       confirm={confirm}
       onClose={() => setChatOpen(false)}

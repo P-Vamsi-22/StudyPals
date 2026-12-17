@@ -6,7 +6,7 @@ from sqlmodel import Session, SQLModel, select
 from app.core.database import engine
 from app.core.utils import utc_now
 from app.models import PomodoroPreset, StudySession, Subject, User
-from app.routers import auth, chat, friends, health, pomodoros, sessions, subjects, syllabus, tasks
+from app.routers import ai_chat, auth, chat, friends, health, pomodoros, sessions, subjects, syllabus, tasks
 from app.services.xp import clock_spans, session_xp
 
 app = FastAPI(title="StudyPals")
@@ -24,6 +24,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(ai_chat.router)
 app.include_router(auth.router)
 app.include_router(friends.router)
 app.include_router(sessions.router)

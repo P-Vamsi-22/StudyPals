@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ClipboardList, GripHorizontal, Send, SmilePlus, Trash2, X } from 'lucide-react'
+import { Bot, ClipboardList, GripHorizontal, Send, SmilePlus, Trash2, X } from 'lucide-react'
 
 export const REACTIONS = ['👍', '🔥', '💪', '👏']
 
@@ -143,7 +143,7 @@ function readPosition() {
   }
 }
 
-export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, reportReminder = false }) {
+export function ChatPanel({ chat, user, users, api = '', authToken = '', onOpenReport, confirm, onClose, reportReminder = false }) {
   const panelRef = useRef(null)
   // Where you dragged the window to (null = its normal spot on the right).
   const [position, setPosition] = useState(readPosition)
@@ -151,6 +151,9 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState('')
+  const [chatTab, setChatTab] = useState('group')
+  const [aiMessages, setAiMessages] = useState([])
+  const [aiSending, setAiSending] = useState(false)
   const listRef = useRef(null)
   const stickToBottomRef = useRef(true)
   const byId = Object.fromEntries(users.map(person => [person.id, person]))
@@ -167,7 +170,7 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
   useLayoutEffect(() => {
     const list = listRef.current
     if (list && stickToBottomRef.current) list.scrollTop = list.scrollHeight
-  }, [visible.length, visible[visible.length - 1]?.updated_at])
+  }, [chatTab, visible.length, visible[visible.length - 1]?.updated_at, aiMessages.length])
 
   // Keep the window fully on screen.
   function clamp(x, y) {
@@ -236,6 +239,10 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
   async function send() {
     const text = draft.trim()
     if (!text || sending) return
+    if (chatTab === 'ai') {
+      await sendAi(text)
+      return
+    }
     setSending(true)
     setSendError('')
     try {
@@ -246,6 +253,35 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
       setSendError(error.message || 'Couldn’t send. Try again.')
     } finally {
       setSending(false)
+    }
+  }
+
+  async function sendAi(message) {
+    const text = message.trim()
+    if (!text || aiSending) return
+    const history = aiMessages.map(item => ({ role: item.role, content: item.content }))
+    setAiMessages(current => [...current, { role: 'user', content: text }])
+    setDraft('')
+    setAiSending(true)
+    setSendError('')
+    const payload = { user_id: user?.id, message: text, history }
+    console.log('[StudyBuddy] sending:', JSON.stringify(payload).slice(0, 200))
+    try {
+      const response = await fetch(`${api}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await response.json().catch(() => ({}))
+      console.log('[StudyBuddy] response:', response.status, JSON.stringify(data).slice(0, 300))
+      if (!response.ok) throw new Error(data.detail || `Request failed (${response.status})`)
+      setAiMessages(current => [...current, { role: 'assistant', content: data.reply }])
+      stickToBottomRef.current = true
+    } catch (error) {
+      console.error('[StudyBuddy] error:', error)
+      setSendError(error.message || 'Could not reach StudyBuddy. Try again.')
+    } finally {
+      setAiSending(false)
     }
   }
 
@@ -278,24 +314,29 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
           >
             <GripHorizontal size={16} className="chat-grip" aria-hidden="true" />
             <div>
-              <strong>Group chat</strong>
-              <span>{users.length} member{users.length === 1 ? '' : 's'} · reports and messages</span>
+              <strong>{chatTab === 'ai' ? 'StudyBuddy' : 'Group chat'}</strong>
+              <span>{chatTab === 'ai' ? 'Your personal study assistant' : `${users.length} member${users.length === 1 ? '' : 's'} · reports and messages`}</span>
             </div>
-            <button type="button" className="chat-report-button" onClick={onOpenReport}>
+            {chatTab === 'group' && <button type="button" className="chat-report-button" onClick={onOpenReport}>
               <ClipboardList size={14} /> Daily report
-            </button>
+            </button>}
             {onClose && (
               <button type="button" className="chat-close" onClick={onClose} aria-label="Close chat"><X size={18} /></button>
             )}
           </header>
 
-          {reportReminder && (
+          <div className="chat-tab-bar" role="tablist" aria-label="Chat mode">
+            <button type="button" role="tab" aria-selected={chatTab === 'group'} className={chatTab === 'group' ? 'chat-tab active' : 'chat-tab'} onClick={() => { setChatTab('group'); setSendError('') }}>Group</button>
+            <button type="button" role="tab" aria-selected={chatTab === 'ai'} className={chatTab === 'ai' ? 'chat-tab active' : 'chat-tab'} onClick={() => { setChatTab('ai'); setSendError('') }}>StudyBuddy</button>
+          </div>
+
+          {chatTab === 'group' && reportReminder && (
             <div className="chat-reminder">
               <span>You haven’t posted today’s daily report yet.</span>
               <button type="button" onClick={onOpenReport}>Write it now</button>
             </div>
           )}
-          <div className="chat-list" ref={listRef} onScroll={onScroll}>
+          {chatTab === 'group' ? <div className="chat-list" ref={listRef} onScroll={onScroll}>
             {!chat.loaded && <p className="chat-empty">Loading messages…</p>}
             {chat.loaded && !visible.length && (
               <p className="chat-empty">No messages yet. Say hi, or post your first daily report.</p>
@@ -318,9 +359,30 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
                 />,
               ]
             })}
-          </div>
+          </div> : <div className="chat-list ai-chat-list" ref={listRef} onScroll={onScroll}>
+            {!aiMessages.length && !aiSending && (
+              <div className="ai-suggestions">
+                <p>Ask StudyBuddy about your progress</p>
+                {[
+                  'How much did I study this week?',
+                  'Compare me with my top friend',
+                  'Where should I focus?',
+                  "What's my streak?",
+                ].map(suggestion => <button key={suggestion} type="button" className="ai-suggestion" onClick={() => sendAi(suggestion)}>{suggestion}</button>)}
+              </div>
+            )}
+            {aiMessages.map((item, index) => (
+              <div className={item.role === 'user' ? 'chat-row mine ai-message' : 'chat-row ai-message'} key={`${item.role}-${index}`}>
+                <div className="chat-content">
+                  {item.role === 'assistant' && <span className="ai-message-label"><Bot size={12} /> StudyBuddy</span>}
+                  <div className="chat-bubble">{item.content}</div>
+                </div>
+              </div>
+            ))}
+            {aiSending && <div className="chat-row ai-message"><div className="chat-content"><span className="ai-message-label"><Bot size={12} /> StudyBuddy</span><div className="ai-typing" aria-label="StudyBuddy is thinking"><i /><i /><i /></div></div></div>}
+          </div>}
 
-          {(chat.error || sendError) && <p className="chat-error">{sendError || chat.error}</p>}
+          {(sendError || (chatTab === 'group' && chat.error)) && <p className="chat-error">{sendError || chat.error}</p>}
           <form className="chat-composer" onSubmit={event => { event.preventDefault(); send() }}>
             <textarea
               value={draft}
@@ -331,11 +393,11 @@ export function ChatPanel({ chat, user, users, onOpenReport, confirm, onClose, r
                   send()
                 }
               }}
-              placeholder="Message the group…  (Shift+Enter for a new line)"
+              placeholder={chatTab === 'ai' ? 'Ask StudyBuddy…' : 'Message the group…  (Shift+Enter for a new line)'}
               rows={1}
               maxLength={2000}
             />
-            <button type="submit" disabled={!draft.trim() || sending} aria-label="Send"><Send size={16} /></button>
+            <button type="submit" disabled={!draft.trim() || sending || aiSending} aria-label="Send"><Send size={16} /></button>
           </form>
         </section>
   )
